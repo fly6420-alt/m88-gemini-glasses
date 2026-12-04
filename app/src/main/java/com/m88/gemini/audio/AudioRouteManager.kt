@@ -1,0 +1,173 @@
+package com.m88.gemini.audio
+
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import android.os.Build
+import androidx.core.content.ContextCompat
+
+/**
+ * 안드로이드 오디오 경로를 관리한다.
+ *
+ * M88 안경은 일반 블루투스 헤드셋(HFP/SCO + A2DP)으로 잡히기 때문에,
+ * 마이크와 스피커를 안경으로 보내려면 "통화(communication) 오디오 경로"를
+ * 안경으로 바꿔야 한다.
+ *
+ *  - Android 12(API 31) 이상: AudioManager.setCommunicationDevice()
+ *  - Android 11(API 30) 이하: startBluetoothSco() / isBluetoothScoOn
+ */
+class AudioRouteManager(private val context: Context) {
+
+    data class RouteInfo(
+        val label: String,
+        val isBluetooth: Boolean
+    )
+
+    private val audioManager: AudioManager =
+        context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+
+    private var activeDeviceName: String? = null
+
+    fun hasBluetoothPermission(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
+        return ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.BLUETOOTH_CONNECT
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    /** 현재 연결된 블루투스 오디오 기기(안경/헤드셋). 없으면 null. */
+    fun bluetoothAudioDevice(): AudioDeviceInfo? {
+        if (!hasBluetoothPermission()) return null
+        val devices = try {
+            audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        } catch (e: SecurityException) {
+            return null
+        }
+        return devices.firstOrNull { isBluetoothAudio(it) }
+    }
+
+    private fun isBluetoothAudio(device: AudioDeviceInfo): Boolean = when (device.type) {
+        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+        AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> true
+
+        else -> Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            (device.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                device.type == AudioDeviceInfo.TYPE_BLE_SPEAKER)
+    }
+
+    /** 대화를 시작하기 전/중에 보여줄 상태 문구. */
+    fun describe(): RouteInfo {
+        val device = bluetoothAudioDevice()
+        return when {
+            device != null -> {
+                val name = device.productName?.toString().orEmpty().ifEmpty { "블루투스 오디오" }
+                RouteInfo("$name 연결됨", true)
+            }
+
+            !hasBluetoothPermission() ->
+                RouteInfo("블루투스 권한이 필요합니다", false)
+
+            else ->
+                RouteInfo("안경이 연결되어 있지 않습니다 (휴대폰 마이크 사용)", false)
+        }
+    }
+
+    /**
+     * 마이크/스피커를 안경으로 돌린다. 블루투스 기기가 없으면 휴대폰 스피커를 쓴다.
+     */
+    @Suppress("DEPRECATION")
+    fun startVoiceRoute(useBluetooth: Boolean): RouteInfo {
+        try {
+            audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+        } catch (e: Exception) {
+            // 일부 기기/모드에서는 통화 모드 설정이 실패할 수 있다. 계속 진행한다.
+        }
+
+        if (!useBluetooth) {
+            setSpeakerphone(true)
+            return RouteInfo("휴대폰 스피커/마이크", false)
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val target = try {
+                audioManager.availableCommunicationDevices.firstOrNull {
+                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                        it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+                }
+            } catch (e: SecurityException) {
+                null
+            }
+
+            if (target != null) {
+                val name = target.productName?.toString().orEmpty().ifEmpty { "블루투스 안경" }
+                val switched = try {
+                    audioManager.setCommunicationDevice(target)
+                } catch (e: Exception) {
+                    false
+                }
+                if (switched) {
+                    activeDeviceName = name
+                    setSpeakerphone(false)
+                    return RouteInfo("$name (통화 경로)", true)
+                }
+            }
+            activeDeviceName = null
+            setSpeakerphone(true)
+            return RouteInfo("휴대폰 스피커/마이크", false)
+        } else {
+            // Android 11 이하: SCO 프로파일 사용
+            val name = bluetoothAudioDevice()?.productName?.toString()
+                ?.ifEmpty { null } ?: "블루투스 안경"
+            val started = try {
+                audioManager.startBluetoothSco()
+                audioManager.isBluetoothScoOn = true
+                true
+            } catch (e: SecurityException) {
+                false
+            } catch (e: Exception) {
+                false
+            }
+            activeDeviceName = if (started) name else null
+            setSpeakerphone(!started)
+            return if (started) {
+                RouteInfo("$name (SCO)", true)
+            } else {
+                RouteInfo("휴대폰 스피커/마이크", false)
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun setSpeakerphone(on: Boolean) {
+        try {
+            audioManager.isSpeakerphoneOn = on
+        } catch (e: Exception) {
+            // 무시
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    fun stopVoiceRoute() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                audioManager.clearCommunicationDevice()
+            } else {
+                audioManager.stopBluetoothSco()
+                audioManager.isBluetoothScoOn = false
+            }
+        } catch (e: Exception) {
+            // 무시: 이미 끊어졌을 수 있다.
+        }
+        activeDeviceName = null
+        try {
+            audioManager.mode = AudioManager.MODE_NORMAL
+        } catch (e: Exception) {
+            // 무시
+        }
+    }
+
+    fun activeName(): String? = activeDeviceName
+}
