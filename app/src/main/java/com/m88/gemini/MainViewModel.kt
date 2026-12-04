@@ -536,7 +536,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun startCapture() {
-        val liveClient = client ?: return        val newRecorder = PcmRecorder(
+        val liveClient = client ?: return
+        val newRecorder = PcmRecorder(
             onChunk = { chunk -> liveClient.sendAudio(chunk) },
             onError = { message -> appendLog("오류", message) }
         )
