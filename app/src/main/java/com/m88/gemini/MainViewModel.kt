@@ -216,8 +216,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** 안경이 찍은 사진을 기다리는 AI 함수 호출 */
     private var pendingToolCall: ToolCall? = null
 
+    /** 재연결 때 이전 소켓의 콜백을 구분하기 위한 세대 번호 */
+    private var sessionGeneration = 0
+
     /** Live 연결 실패 후 자동으로 텍스트+TTS 모드로 넘어갔는지 */
     private var autoFellBack = false
+
+    /**
+     * 세션 설정 단계. 0=모든 기능, 1=함수 호출 제외, 2=함수 호출·VAD 설정 모두 제외.
+     * 모델이 지원하지 않는 설정을 보내면 그 단계를 하나씩 빼고 다시 연결해 본다.
+     */
+    private var setupStage = 0
 
     private data class ToolCall(val id: String, val name: String)
 
@@ -833,6 +842,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         state = state.copy(session = SessionState.CONNECTING, micMuted = false)
+        sessionGeneration += 1
         suppressPlayback = false
         appendLog("시스템", "Gemini Live에 연결하는 중…")
 
@@ -861,8 +871,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             model = state.model.trim(),
             systemInstruction = buildSystemInstruction(),
             voiceName = state.voiceName,
-            silenceDurationMs = state.vadSilenceMs,
-            enableToolCalls = true
+            silenceDurationMs = if (setupStage <= 1) state.vadSilenceMs else 0,
+            enableToolCalls = setupStage == 0
         )
     }
 
@@ -877,35 +887,48 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun createGeminiListener(): GeminiLiveClient.Listener {
+        // 세대 번호를 찍어 둬서, 다시 연결한 뒤 이전 소켓에서 늦게 오는 콜백은 무시한다.
+        val generation = sessionGeneration
         return object : GeminiLiveClient.Listener {
 
+            private fun current(): Boolean = generation == sessionGeneration
+
             override fun onSetupComplete() {
-                mainHandler.post { startCapture() }
+                if (!current()) return
+                mainHandler.post { if (current()) startCapture() }
             }
 
             override fun onAudioChunk(pcm: ByteArray) {
-                if (suppressPlayback) return
+                if (!current() || suppressPlayback) return
                 player?.enqueue(pcm)
             }
 
             override fun onInterrupted() {
+                if (!current()) return
                 player?.flush()
-                mainHandler.post { appendLog("시스템", "말소리가 감지되어 재생을 멈췄습니다.") }
+                mainHandler.post {
+                    if (current()) appendLog("시스템", "말소리가 감지되어 재생을 멈췄습니다.")
+                }
             }
 
             override fun onInputTranscript(text: String) {
+                if (!current()) return
                 mainHandler.post {
+                    if (!current()) return@post
                     appendPartialOnMain("나", text)
                     handleVoiceCommands(text)
                 }
             }
 
             override fun onOutputTranscript(text: String) {
-                mainHandler.post { appendPartialOnMain("제미나이", text) }
+                if (!current()) return
+                mainHandler.post { if (current()) appendPartialOnMain("제미나이", text) }
             }
 
             override fun onTurnComplete() {
+                if (!current()) return
                 mainHandler.post {
+                    if (!current()) return@post
                     finishAllPartialsOnMain()
                     suppressPlayback = false
                     state = state.copy(thinking = false)
@@ -913,11 +936,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
 
             override fun onToolCall(id: String, name: String, argsJson: String) {
-                mainHandler.post { handleToolCall(id, name, argsJson) }
+                if (!current()) return
+                mainHandler.post { if (current()) handleToolCall(id, name, argsJson) }
             }
 
             override fun onClosed(reason: String) {
+                if (!current()) return
                 mainHandler.post {
+                    if (!current()) return@post
                     if (state.session != SessionState.IDLE) {
                         appendLog("시스템", reason)
                         maybeFallBackToRest(reason)
@@ -926,14 +952,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
 
             override fun onError(message: String) {
+                if (!current()) return
                 mainHandler.post {
+                    if (!current()) return@post
                     appendLog("오류", message)
                     if (state.session != SessionState.IDLE) maybeFallBackToRest(message)
                 }
             }
 
             override fun onNotice(message: String) {
-                mainHandler.post { appendLog("안내", message) }
+                if (!current()) return
+                mainHandler.post { if (current()) appendLog("안내", message) }
             }
         }
     }
@@ -966,6 +995,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun shutdown(finalState: SessionState) {
+        sessionGeneration += 1
         val oldRecorder = recorder
         val oldPlayer = player
         val oldClient = client
@@ -1142,7 +1172,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
-    /** Live 연결이 계속 실패하면 텍스트+TTS 모드로 자동 전환한다. */
+    /** Live 연결이 계속 실패하면 설정을 줄여 다시 시도하고, 그래도 안 되면 텍스트+TTS 모드로 전환한다. */
     private fun maybeFallBackToRest(message: String) {
         if (state.engine != EngineMode.LIVE) {
             shutdown(SessionState.ERROR)
@@ -1156,11 +1186,36 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         val fatalConfigError = listOf("API key", "API 키", "권한", "400", "403", "404")
             .any { message.contains(it, ignoreCase = true) }
-        if (fatalConfigError || autoFellBack) {
+        if (fatalConfigError) {
+            shutdown(SessionState.ERROR)
+            return
+        }
+
+        // 모델이 함수 호출·VAD 설정을 거부한 경우: 하나씩 빼고 다시 연결해 본다.
+        if (setupStage < 2) {
+            setupStage += 1
+            appendLog(
+                "안내",
+                if (setupStage == 1) {
+                    "이 모델이 사진 자동 요청(함수 호출)을 받지 않아 그 기능만 빼고 다시 연결합니다."
+                } else {
+                    "모델 호환을 위해 말끝 감지 설정도 기본값으로 두고 다시 연결합니다."
+                }
+            )
+            shutdown(SessionState.IDLE)
+            viewModelScope.launch {
+                delay(700)
+                startSession()
+            }
+            return
+        }
+
+        if (autoFellBack) {
             shutdown(SessionState.ERROR)
             return
         }
         autoFellBack = true
+        setupStage = 0
         appendLog(
             "안내",
             "실시간 음성 연결이 되지 않아 '텍스트 + TTS' 방식으로 자동 전환합니다. " +

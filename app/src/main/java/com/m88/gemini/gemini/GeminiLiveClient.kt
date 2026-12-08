@@ -174,14 +174,17 @@ class GeminiLiveClient(private val listener: Listener) {
                 JSONObject().apply {
                     put("activityHandling", "START_OF_ACTIVITY_INTERRUPTS")
                     // 말끝(무음) 판정 길이 — 앱의 VAD 설정과 같은 값을 서버에 알려 준다.
-                    put(
-                        "automaticActivityDetection",
-                        JSONObject().apply {
-                            put("disabled", false)
-                            put("silenceDurationMs", silenceDurationMs.coerceIn(300, 3000))
-                            put("prefixPaddingMs", 300)
-                        }
-                    )
+                    // 0 이면 서버 기본값을 쓰도록 이 블록을 생략한다(모델 호환용).
+                    if (silenceDurationMs > 0) {
+                        put(
+                            "automaticActivityDetection",
+                            JSONObject().apply {
+                                put("disabled", false)
+                                put("silenceDurationMs", silenceDurationMs.coerceIn(300, 3000))
+                                put("prefixPaddingMs", 300)
+                            }
+                        )
+                    }
                 }
             )
             if (enableToolCalls) {
