@@ -13,18 +13,30 @@ import androidx.lifecycle.viewModelScope
 import com.m88.gemini.audio.AudioRouteManager
 import com.m88.gemini.audio.PcmPlayer
 import com.m88.gemini.audio.PcmRecorder
+import com.m88.gemini.audio.TtsSpeaker
 import com.m88.gemini.ble.BleDeviceItem
 import com.m88.gemini.ble.BlePermissions
 import com.m88.gemini.ble.BleState
 import com.m88.gemini.ble.GlassesBleClient
 import com.m88.gemini.gemini.GeminiLiveClient
+import com.m88.gemini.gemini.GeminiRestClient
 import com.m88.gemini.media.PhotoPermissions
 import com.m88.gemini.media.PhotoWatcher
+import com.m88.gemini.service.AssistantService
+import com.m88.gemini.service.SessionBridge
+import com.m88.gemini.settings.AnswerLength
+import com.m88.gemini.settings.EngineMode
+import com.m88.gemini.settings.LiveVoices
+import com.m88.gemini.settings.ModelCatalog
+import com.m88.gemini.speech.SpeechInput
+import com.m88.gemini.util.ConversationStore
 import com.m88.gemini.util.ImageUtils
+import com.m88.gemini.util.MediaStoreUtils
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -35,29 +47,58 @@ enum class SessionState { IDLE, CONNECTING, LIVE, ERROR }
 enum class AssistantMode(val label: String, val emoji: String, val hint: String) {
     ASSISTANT("AI 비서", "🤖", "사물·메뉴판·약 성분표·손글씨를 설명하고 이어서 질문"),
     INTERPRETER("실시간 통역", "🌐", "외국어를 들으면 바로 한국어로 통역"),
-    QUIZ("문제 풀이", "🧮", "수학·수능·퀴즈를 단계별로 풀이")
+    QUIZ("문제 풀이", "🧮", "수학·수능·퀴즈를 단계별로 풀이"),
+    CUSTOM("직접 설정", "✏️", "내가 쓴 시스템 프롬프트로 대화")
 }
+
+/** 원터치 촬영 결과 — UI 가 카메라를 열어야 하는지 알려 준다. */
+enum class CaptureOutcome { GLASSES, LATEST_GALLERY, NEEDS_CAMERA, NOT_READY }
 
 data class LogEntry(
     val id: Long,
     val tag: String,
     val text: String,
-    val partial: Boolean = false
+    val time: String = "",
+    val partial: Boolean = false,
+    /** AI 답변을 '다시 듣기' 할 수 있는지 */
+    val replayable: Boolean = false
 )
 
 data class UiState(
+    // 설정
     val apiKey: String = "",
     val model: String = GeminiLiveClient.DEFAULT_MODEL,
+    val restModel: String = "gemini-2.5-flash",
     val useBluetooth: Boolean = true,
+    val engine: EngineMode = EngineMode.LIVE,
+    val answerLength: AnswerLength = AnswerLength.NORMAL,
+    val voiceName: String = "Aoede",
+    val volume: Float = 1.0f,
+    val speechRate: Float = 0.85f,
+    val pitch: Float = 1.0f,
+    val ttsVoice: String = "",
+    val ttsVoices: List<String> = emptyList(),
+    val vadSilenceMs: Int = 800,
+    val backgroundMode: Boolean = true,
+    val autoReconnect: Boolean = true,
+    val customPrompt: String = "",
+    val mode: AssistantMode = AssistantMode.ASSISTANT,
+    val voiceTrigger: Boolean = false,
+    // 상태
     val routeLabel: String = "확인 중…",
     val glassesConnected: Boolean = false,
     val session: SessionState = SessionState.IDLE,
     val log: List<LogEntry> = emptyList(),
     val autoPhoto: Boolean = true,
     val photoPermissionText: String = "사진 접근 권한 없음",
-    val mode: AssistantMode = AssistantMode.ASSISTANT,
-    val voiceTrigger: Boolean = false,
-    // ---- BLE 직접 제어
+    val listening: Boolean = false,
+    val thinking: Boolean = false,
+    val vadSpeaking: Boolean = false,
+    val vadLevel: Float = 0f,
+    val micMuted: Boolean = false,
+    val usingTts: Boolean,
+    val foregroundService: Boolean = false,
+    // BLE
     val bleState: BleState = BleState.DISCONNECTED,
     val bleScanning: Boolean = false,
     val bleDevices: List<BleDeviceItem> = emptyList(),
@@ -68,7 +109,9 @@ data class UiState(
     val bleProtocolSupported: Boolean = false,
     val bleDiagnostics: String = "",
     val blePermissionText: String = ""
-)
+) {
+    val active: Boolean get() = session == SessionState.LIVE || session == SessionState.CONNECTING
+}
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
 
@@ -76,10 +119,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         private const val PREFS = "m88_gemini"
         private const val KEY_API_KEY = "api_key"
         private const val KEY_MODEL = "model"
+        private const val KEY_REST_MODEL = "rest_model"
         private const val KEY_BLUETOOTH = "use_bluetooth"
         private const val KEY_AUTO_PHOTO = "auto_photo"
         private const val KEY_MODE = "assistant_mode"
         private const val KEY_VOICE_TRIGGER = "voice_trigger"
+        private const val KEY_CUSTOM_PROMPT = "custom_prompt"
+        private const val KEY_ANSWER_LENGTH = "answer_length"
+        private const val KEY_VOICE_NAME = "voice_name"
+        private const val KEY_VOLUME = "volume"
+        private const val KEY_SPEECH_RATE = "speech_rate"
+        private const val KEY_PITCH = "pitch"
+        private const val KEY_TTS_VOICE = "tts_voice"
+        private const val KEY_VAD_SILENCE = "vad_silence"
+        private const val KEY_BACKGROUND = "background_mode"
+        private const val KEY_AUTO_RECONNECT = "auto_reconnect"
+        private const val KEY_ENGINE = "engine_mode"
         private const val MAX_LOG = 300
 
         private const val AUTO_PHOTO_PROMPT =
@@ -93,6 +148,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         private const val MANUAL_PHOTO_PROMPT =
             "이 사진을 보고 무엇이 보이는지 한국어로 짧게 설명해줘."
 
+        private const val SELF_CAPTURE_PROMPT =
+            "방금 내가 본 것을 찍은 사진이야. 사진을 보고 무엇이 보이는지, 내가 물은 것에 답이 되는지 " +
+                "한국어로 짧게 짚어줘."
+
         /** 이 말이 들리면 재생을 멈춘다. */
         private val STOP_PHRASES = listOf("그만", "멈춰", "멈춤", "조용히", "스톱", "스탑")
 
@@ -103,12 +162,34 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
     private val routeManager = AudioRouteManager(app)
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val conversationStore = ConversationStore(app)
+    private val tts = TtsSpeaker(app)
 
     private var player: PcmPlayer? = null
     private var recorder: PcmRecorder? = null
     private var client: GeminiLiveClient? = null
+    private var speechInput: SpeechInput? = null
     private var photoWatcher: PhotoWatcher? = null
     private val bleClient = GlassesBleClient(app, createBleListener())
+
+    /** 알림·안경 버튼에서 들어오는 동작을 ViewModel 로 넘긴다. */
+    private val bridgeActions: SessionBridge.Actions = object : SessionBridge.Actions {
+        override fun onToggleTalk() {
+            mainHandler.post { toggleTalk() }
+        }
+
+        override fun onCapture() {
+            mainHandler.post { captureOneTouch(fromGlassesButton = true) }
+        }
+
+        override fun onStopSpeaking() {
+            mainHandler.post { stopSpeaking() }
+        }
+
+        override fun onStopRequested() {
+            mainHandler.post { stopSession() }
+        }
+    }
 
     private var nextLogId = 1L
     private var lastAutoPhotoAt = 0L
@@ -123,29 +204,94 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** 재생을 멈춘 시각 (새로 말을 시작하면 다시 들리게 한다) */
     private var lastStopAtMs = 0L
 
-    var state by mutableStateOf(UiState())
+    /** 마지막으로 오디오 경로를 다시 잡은 시각 */
+    private var lastRouteFixAt = 0L
+
+    /** 알림 문구를 마지막으로 보낸 값 */
+    private var lastStatusPushed = ""
+
+    /** TTS 목소리 목록을 다시 시도한 횟수 */
+    private var ttsRetry = 0
+
+    /** 안경이 찍은 사진을 기다리는 AI 함수 호출 */
+    private var pendingToolCall: ToolCall? = null
+
+    /** Live 연결 실패 후 자동으로 텍스트+TTS 모드로 넘어갔는지 */
+    private var autoFellBack = false
+
+    private data class ToolCall(val id: String, val name: String)
+
+    var state by mutableStateOf(UiState(usingTts = false))
         private set
 
     init {
-        val savedKey = prefs.getString(KEY_API_KEY, "").orEmpty()
-        val savedModel = prefs.getString(KEY_MODEL, "").orEmpty()
         state = state.copy(
-            apiKey = savedKey,
-            model = savedModel.ifBlank { GeminiLiveClient.DEFAULT_MODEL },
+            apiKey = prefs.getString(KEY_API_KEY, "").orEmpty(),
+            model = prefs.getString(KEY_MODEL, "").orEmpty()
+                .ifBlank { GeminiLiveClient.DEFAULT_MODEL },
+            restModel = prefs.getString(KEY_REST_MODEL, "").orEmpty().ifBlank { "gemini-2.5-flash" },
             useBluetooth = prefs.getBoolean(KEY_BLUETOOTH, true),
+            engine = runCatching {
+                EngineMode.valueOf(
+                    prefs.getString(KEY_ENGINE, EngineMode.LIVE.name).orEmpty()
+                )
+            }.getOrDefault(EngineMode.LIVE),
+            answerLength = runCatching {
+                AnswerLength.valueOf(
+                    prefs.getString(KEY_ANSWER_LENGTH, AnswerLength.NORMAL.name).orEmpty()
+                )
+            }.getOrDefault(AnswerLength.NORMAL),
+            voiceName = prefs.getString(KEY_VOICE_NAME, "Aoede").orEmpty().ifBlank { "Aoede" },
+            volume = prefs.getFloat(KEY_VOLUME, 1.0f),
+            speechRate = prefs.getFloat(KEY_SPEECH_RATE, 0.85f),
+            pitch = prefs.getFloat(KEY_PITCH, 1.0f),
+            ttsVoice = prefs.getString(KEY_TTS_VOICE, "").orEmpty(),
+            vadSilenceMs = prefs.getInt(KEY_VAD_SILENCE, 800),
+            backgroundMode = prefs.getBoolean(KEY_BACKGROUND, true),
+            autoReconnect = prefs.getBoolean(KEY_AUTO_RECONNECT, true),
+            customPrompt = prefs.getString(KEY_CUSTOM_PROMPT, "").orEmpty(),
             autoPhoto = prefs.getBoolean(KEY_AUTO_PHOTO, true),
             voiceTrigger = prefs.getBoolean(KEY_VOICE_TRIGGER, false),
             mode = runCatching {
-                AssistantMode.valueOf(prefs.getString(KEY_MODE, AssistantMode.ASSISTANT.name)!!)
+                AssistantMode.valueOf(
+                    prefs.getString(KEY_MODE, AssistantMode.ASSISTANT.name).orEmpty()
+                )
             }.getOrDefault(AssistantMode.ASSISTANT),
             photoPermissionText = PhotoPermissions.permissionStateText(app),
-            blePermissionText = BlePermissions.missingText(app)
+            blePermissionText = BlePermissions.missingText(app),
+            usingTts = prefs.getString(KEY_ENGINE, "") == EngineMode.REST.name
         )
 
-        // 안경 연결 상태를 계속 갱신한다.
+        bleClient.setAutoReconnect(state.autoReconnect)
+        applyVoiceSettings()
+        tts.setListener(object : TtsSpeaker.Listener {
+            override fun onTtsStart() {
+                state = state.copy(usingTts = true)
+            }
+
+            override fun onTtsDone() {
+                state = state.copy(usingTts = false)
+                if (state.session == SessionState.LIVE && state.engine == EngineMode.REST) {
+                    resumeRestListening()
+                }
+            }
+
+            override fun onTtsError(message: String) {
+                state = state.copy(usingTts = false)
+                appendLog("안내", message)
+            }
+        })
+
+        SessionBridge.actions = bridgeActions
+
+        restoreConversation()
+
+        // 안경 연결 상태·오디오 경로를 계속 갱신하고, 끊기면 스스로 되살린다.
         viewModelScope.launch {
             while (true) {
                 refreshRoute()
+                keepAudioRouteAlive()
+                pushStatus()
                 delay(3_000)
             }
         }
@@ -159,13 +305,135 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun onModelChange(value: String) {
-        state = state.copy(model = value)
-        prefs.edit().putString(KEY_MODEL, value).apply()
+        state = state.copy(model = value.trim())
+        prefs.edit().putString(KEY_MODEL, value.trim()).apply()
+    }
+
+    fun onRestModelChange(value: String) {
+        state = state.copy(restModel = value.trim())
+        prefs.edit().putString(KEY_REST_MODEL, value.trim()).apply()
     }
 
     fun onUseBluetoothChange(useBluetooth: Boolean) {
         state = state.copy(useBluetooth = useBluetooth)
         prefs.edit().putBoolean(KEY_BLUETOOTH, useBluetooth).apply()
+    }
+
+    fun setAnswerLength(length: AnswerLength) {
+        state = state.copy(answerLength = length)
+        prefs.edit().putString(KEY_ANSWER_LENGTH, length.name).apply()
+        appendLog("시스템", "답변 길이를 '${length.label}'로 바꿨습니다.")
+        reconfigureIfLive()
+    }
+
+    fun setVoiceName(name: String) {
+        state = state.copy(voiceName = name)
+        prefs.edit().putString(KEY_VOICE_NAME, name).apply()
+        appendLog("시스템", "목소리를 ${LiveVoices.labelOf(name)} 로 바꿨습니다.")
+        reconfigureIfLive()
+    }
+
+    fun setVolume(value: Float) {
+        val volume = value.coerceIn(0f, 1f)
+        state = state.copy(volume = volume)
+        prefs.edit().putFloat(KEY_VOLUME, volume).apply()
+        player?.setVolume(volume)
+        applyVoiceSettings()
+    }
+
+    fun setSpeechRate(value: Float) {
+        val rate = value.coerceIn(0.4f, 2f)
+        state = state.copy(speechRate = rate)
+        prefs.edit().putFloat(KEY_SPEECH_RATE, rate).apply()
+        applyVoiceSettings()
+    }
+
+    fun setPitch(value: Float) {
+        val pitch = value.coerceIn(0.4f, 2f)
+        state = state.copy(pitch = pitch)
+        prefs.edit().putFloat(KEY_PITCH, pitch).apply()
+        applyVoiceSettings()
+    }
+
+    fun setTtsVoice(name: String) {
+        state = state.copy(ttsVoice = name)
+        prefs.edit().putString(KEY_TTS_VOICE, name).apply()
+        applyVoiceSettings()
+    }
+
+    fun refreshTtsVoices() {
+        if (!tts.ready) {
+            tts.prepare()
+            ttsRetry += 1
+            if (ttsRetry <= 6) {
+                mainHandler.postDelayed({ refreshTtsVoices() }, 700L)
+            } else {
+                appendLog("안내", "음성 합성 엔진을 준비하지 못했습니다. 기본 목소리로 읽습니다.")
+            }
+            return
+        }
+        ttsRetry = 0
+        val voices = tts.koreanVoices()
+        state = state.copy(ttsVoices = voices)
+        appendLog(
+            "시스템",
+            if (voices.isEmpty()) "이 기기의 음성 합성 목소리 목록을 읽지 못했습니다. 기본 목소리로 읽습니다."
+            else "사용 가능한 한국어 목소리 ${voices.size}개를 찾았습니다."
+        )
+    }
+
+    fun setVadSilence(ms: Int) {
+        val value = ms.coerceIn(300, 2000)
+        state = state.copy(vadSilenceMs = value)
+        prefs.edit().putInt(KEY_VAD_SILENCE, value).apply()
+        reconfigureIfLive()
+    }
+
+    fun setBackgroundMode(enabled: Boolean) {
+        state = state.copy(backgroundMode = enabled)
+        prefs.edit().putBoolean(KEY_BACKGROUND, enabled).apply()
+        if (enabled && state.active) {
+            AssistantService.start(getApplication())
+        } else if (!enabled) {
+            AssistantService.stop(getApplication())
+            state = state.copy(foregroundService = false)
+        }
+        appendLog(
+            "시스템",
+            if (enabled) "화면을 꺼도 계속 동작하도록 백그라운드 실행을 켰습니다."
+            else "백그라운드 실행을 껐습니다. 화면을 끄면 대화가 멈춥니다."
+        )
+    }
+
+    fun setAutoReconnect(enabled: Boolean) {
+        state = state.copy(autoReconnect = enabled)
+        prefs.edit().putBoolean(KEY_AUTO_RECONNECT, enabled).apply()
+        bleClient.setAutoReconnect(enabled)
+        appendLog(
+            "시스템",
+            if (enabled) "블루투스가 끊기면 자동으로 다시 연결합니다."
+            else "블루투스 자동 재연결을 껐습니다."
+        )
+    }
+
+    fun setEngineMode(mode: EngineMode) {
+        if (state.engine == mode) return
+        state = state.copy(engine = mode)
+        prefs.edit().putString(KEY_ENGINE, mode.name).apply()
+        appendLog("시스템", "${mode.label} 방식으로 바꿨습니다. ${mode.hint}")
+        autoFellBack = false
+        if (state.active) {
+            shutdown(SessionState.IDLE)
+            viewModelScope.launch {
+                delay(700)
+                startSession()
+            }
+        }
+    }
+
+    fun onCustomPromptChange(value: String) {
+        state = state.copy(customPrompt = value)
+        prefs.edit().putString(KEY_CUSTOM_PROMPT, value).apply()
     }
 
     /** API 키로 쓸 수 있는 실시간 모델 목록을 확인하고, 지금 모델이 없으면 자동으로 바꿔 준다. */
@@ -184,7 +452,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 appendLog("안내", "실시간 모델 목록을 가져오지 못했습니다. API 키와 네트워크를 확인하세요.")
                 return@launch
             }
-            appendLog("안내", "실시간 모델:" + models.joinToString(", "))
+            appendLog("안내", "실시간 모델: " + models.joinToString(", "))
             val current = state.model.trim().removePrefix("models/")
             if (models.none { it == current }) {
                 val picked = models.firstOrNull { it.contains("native-audio") } ?: models.first()
@@ -194,8 +462,29 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** 텍스트(일반) 모델 목록 확인 */
+    fun findRestModels() {
+        val apiKey = state.apiKey.trim()
+        if (apiKey.isEmpty()) {
+            appendLog("오류", "API 키를 먼저 입력하세요.")
+            return
+        }
+        viewModelScope.launch {
+            val models = withContext(Dispatchers.IO) {
+                runCatching { GeminiRestClient.listTextModels(apiKey) }.getOrDefault(emptyList())
+            }
+            appendLog(
+                "안내",
+                if (models.isEmpty()) "일반 모델 목록을 가져오지 못했습니다."
+                else "일반 모델: " + models.take(20).joinToString(", ")
+            )
+        }
+    }
+
     fun refreshPhotoPermission() {
-        state = state.copy(photoPermissionText = PhotoPermissions.permissionStateText(getApplication()))
+        state = state.copy(
+            photoPermissionText = PhotoPermissions.permissionStateText(getApplication())
+        )
     }
 
     fun setAutoPhotoEnabled(enabled: Boolean) {
@@ -226,9 +515,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         state = state.copy(mode = mode)
         prefs.edit().putString(KEY_MODE, mode.name).apply()
         appendLog("시스템", "${mode.emoji} ${mode.label} 모드로 바꿨습니다. ${mode.hint}")
+        reconfigureIfLive()
+    }
 
+    private fun reconfigureIfLive() {
         if (state.session == SessionState.LIVE || state.session == SessionState.CONNECTING) {
-            appendLog("시스템", "모드를 적용하려고 대화를 잠시 다시 연결합니다…")
+            appendLog("시스템", "설정을 적용하려고 대화를 잠시 다시 연결합니다…")
             shutdown(SessionState.IDLE)
             viewModelScope.launch {
                 delay(1_000)
@@ -250,12 +542,42 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
-    /** 🔇 말 멈추기: 지금 재생 중인 제미나이 목소리를 즉시 끊는다. */
+    /** 🔇 말 멈추기: 지금 재생 중인 목소리를 즉시 끊는다. */
     fun stopSpeaking() {
         suppressPlayback = true
         lastStopAtMs = System.currentTimeMillis()
         player?.flush()
+        tts.stop()
+        state = state.copy(usingTts = false)
         appendLog("시스템", "🔇 재생을 멈췄습니다. 이어서 말씀하세요.")
+    }
+
+    /** 안경 버튼 한 번: 대화를 켜거나, 마이크를 켜고 끈다. */
+    fun toggleTalk() {
+        when (state.session) {
+            SessionState.IDLE, SessionState.ERROR -> startSession()
+            SessionState.CONNECTING -> appendLog("시스템", "지금 연결하는 중입니다. 잠시만 기다려 주세요.")
+            SessionState.LIVE -> {
+                if (state.engine == EngineMode.REST) {
+                    if (state.listening) {
+                        speechInput?.stop()
+                        state = state.copy(listening = false)
+                        appendLog("시스템", "🎙 음성 인식을 잠시 멈췄습니다. 버튼을 다시 누르면 듣습니다.")
+                    } else {
+                        resumeRestListening()
+                    }
+                } else {
+                    val muted = !state.micMuted
+                    recorder?.setMuted(muted)
+                    state = state.copy(micMuted = muted)
+                    appendLog(
+                        "시스템",
+                        if (muted) "🎙 마이크를 껐습니다. 안경 버튼을 다시 누르면 켜집니다."
+                        else "🎙 마이크를 다시 켰습니다. 말씀하세요."
+                    )
+                }
+            }
+        }
     }
 
     // ---------------------------------------------------------------- 안경 BLE
@@ -271,7 +593,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 mainHandler.post {
                     val others = state.bleDevices.filterNot { it.address == device.address }
                     val merged = (others + device).sortedWith(
-                        compareByDescending<BleDeviceItem> { it.likelyGlasses }.thenByDescending { it.rssi }
+                        compareByDescending<BleDeviceItem> { it.likelyGlasses }
+                            .thenByDescending { it.rssi }
                     )
                     state = state.copy(bleDevices = merged.take(20))
                 }
@@ -280,7 +603,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             override fun onBleState(bleState: BleState, message: String) {
                 mainHandler.post {
                     state = state.copy(bleState = bleState, bleStatusText = message)
-                    if (bleState == BleState.DISCONNECTED) {
+                    if (bleState == BleState.DISCONNECTED && !state.autoReconnect) {
                         state = state.copy(
                             bleProtocolSupported = false,
                             bleBattery = -1,
@@ -315,20 +638,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
 
             override fun onThumbnail(jpeg: ByteArray) {
-                mainHandler.post {
-                    val liveClient = client
-                    if (liveClient == null || state.session != SessionState.LIVE) {
-                        appendLog("안내", "안경 사진을 받았지만 대화가 꺼져 있습니다. 대화를 시작한 뒤 다시 눌러 주세요.")
-                        return@post
-                    }
-                    liveClient.sendImage(jpeg, GLASSES_PHOTO_PROMPT)
-                    appendLog("시스템", "안경 사진을 받아 제미나이에게 보냈습니다 (${jpeg.size / 1024}KB).")
-                }
+                mainHandler.post { handleGlassesPhoto(jpeg) }
             }
 
             override fun onPhotoFailed(reason: String) {
                 mainHandler.post {
                     appendLog("오류", reason)
+                    val pending = pendingToolCall
+                    if (pending != null) {
+                        pendingToolCall = null
+                        respondToolCall(
+                            pending,
+                            JSONObject()
+                                .put("status", "failed")
+                                .put("message", "안경 촬영에 실패했습니다. 갤러리 사진으로 대신해 달라고 사용자에게 알려 주세요.")
+                        )
+                    }
                     appendLog(
                         "안내",
                         "직접 촬영이 안 되면 '새 사진 자동 설명'을 켜 두세요. 안경으로 찍은 사진이 갤러리에 들어오면 " +
@@ -390,7 +715,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         bleClient.queryBattery()
     }
 
-    /** 🕶️ 안경으로 바로 찍어 물어보기 */
+    /** 🕶️ 안경으로 바로 찍어 물어보기 (UI 카드의 버튼) */
     fun captureWithGlasses() {
         if (state.session != SessionState.LIVE) {
             appendLog("안내", "대화를 먼저 시작해야 안경으로 찍은 사진을 물어볼 수 있습니다.")
@@ -433,17 +758,63 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun refreshRoute() {
         val info = routeManager.describe()
-        val inSession = state.session == SessionState.LIVE || state.session == SessionState.CONNECTING
+        val inSession = state.active
         state = state.copy(
             glassesConnected = info.isBluetooth,
-            routeLabel = if (inSession) state.routeLabel else info.label
+            routeLabel = if (inSession && state.engine == EngineMode.LIVE) state.routeLabel else info.label
         )
+    }
+
+    /** 안경 오디오 경로가 끊겨 휴대폰으로 돌아갔을 때 조용히 다시 잡아 준다. */
+    private fun keepAudioRouteAlive() {
+        if (state.session != SessionState.LIVE) return
+        if (state.engine != EngineMode.LIVE) return
+        if (!state.useBluetooth) return
+        if (routeManager.bluetoothAudioDevice() == null) return
+        if (routeManager.isBluetoothRouteActive()) return
+        val now = System.currentTimeMillis()
+        if (now - lastRouteFixAt < 8_000L) return
+        lastRouteFixAt = now
+        val info = routeManager.reapplyVoiceRoute()
+        state = state.copy(routeLabel = info.label, glassesConnected = info.isBluetooth)
+        appendLog(
+            "시스템",
+            if (info.isBluetooth) "안경 오디오 경로가 끊겨 다시 연결했습니다 (${info.label})."
+            else "안경 오디오를 잡지 못했습니다. 휴대폰 마이크로 계속합니다."
+        )
+    }
+
+    private fun pushStatus() {
+        val text = when (state.session) {
+            SessionState.LIVE -> if (state.engine == EngineMode.REST) {
+                if (state.listening) "듣는 중 (텍스트 + TTS)" else "대기 중 · 버튼을 누르면 듣습니다"
+            } else {
+                if (state.micMuted) "대화 중 · 마이크 꺼짐" else "대화 중 · 말씀하세요"
+            }
+
+            SessionState.CONNECTING -> "연결하는 중…"
+            SessionState.ERROR -> "오류 · 다시 시도해 주세요"
+            SessionState.IDLE -> "대기 중"
+        }
+        SessionBridge.live = state.session == SessionState.LIVE
+        if (text == lastStatusPushed) return
+        lastStatusPushed = text
+        SessionBridge.statusText = text
+        AssistantService.updateStatus(getApplication(), text)
     }
 
     // ---------------------------------------------------------------- 세션
 
     fun startSession() {
-        if (state.session == SessionState.LIVE || state.session == SessionState.CONNECTING) return
+        if (state.active) return
+
+        if (!hasRecordPermission()) {
+            appendLog(
+                "안내",
+                "마이크 권한이 없어 대화를 시작할 수 없습니다. 아래 '실시간 대화 시작'을 누르고 마이크를 허용해 주세요."
+            )
+            return
+        }
 
         val apiKey = state.apiKey.trim()
         if (apiKey.isEmpty()) {
@@ -451,13 +822,28 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
 
-        state = state.copy(session = SessionState.CONNECTING)
+        if (state.backgroundMode) {
+            AssistantService.start(getApplication())
+            state = state.copy(foregroundService = true)
+        }
+
+        if (state.engine == EngineMode.REST) {
+            startRestSession()
+            return
+        }
+
+        state = state.copy(session = SessionState.CONNECTING, micMuted = false)
         suppressPlayback = false
         appendLog("시스템", "Gemini Live에 연결하는 중…")
 
         val route = routeManager.startVoiceRoute(state.useBluetooth)
         state = state.copy(routeLabel = route.label, glassesConnected = route.isBluetooth)
         appendLog("시스템", "오디오 경로: ${route.label}")
+        tts.streamType = if (route.isBluetooth) {
+            android.media.AudioManager.STREAM_VOICE_CALL
+        } else {
+            android.media.AudioManager.STREAM_MUSIC
+        }
 
         val newPlayer = PcmPlayer()
         if (!newPlayer.start()) {
@@ -465,15 +851,27 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             shutdown(SessionState.ERROR)
             return
         }
+        newPlayer.setVolume(state.volume)
         player = newPlayer
 
         val newClient = GeminiLiveClient(createGeminiListener())
         client = newClient
-        newClient.connect(apiKey, state.model.trim(), buildSystemInstruction())
+        newClient.connect(
+            apiKey = apiKey,
+            model = state.model.trim(),
+            systemInstruction = buildSystemInstruction(),
+            voiceName = state.voiceName,
+            silenceDurationMs = state.vadSilenceMs,
+            enableToolCalls = true
+        )
     }
 
     fun stopSession() {
-        if (state.session == SessionState.IDLE) return
+        if (state.session == SessionState.IDLE) {
+            AssistantService.stop(getApplication())
+            state = state.copy(foregroundService = false)
+            return
+        }
         appendLog("시스템", "대화를 종료합니다.")
         shutdown(SessionState.IDLE)
     }
@@ -510,14 +908,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 mainHandler.post {
                     finishAllPartialsOnMain()
                     suppressPlayback = false
+                    state = state.copy(thinking = false)
                 }
+            }
+
+            override fun onToolCall(id: String, name: String, argsJson: String) {
+                mainHandler.post { handleToolCall(id, name, argsJson) }
             }
 
             override fun onClosed(reason: String) {
                 mainHandler.post {
                     if (state.session != SessionState.IDLE) {
                         appendLog("시스템", reason)
-                        shutdown(SessionState.IDLE)
+                        maybeFallBackToRest(reason)
                     }
                 }
             }
@@ -525,7 +928,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             override fun onError(message: String) {
                 mainHandler.post {
                     appendLog("오류", message)
-                    if (state.session != SessionState.IDLE) shutdown(SessionState.ERROR)
+                    if (state.session != SessionState.IDLE) maybeFallBackToRest(message)
                 }
             }
 
@@ -539,7 +942,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val liveClient = client ?: return
         val newRecorder = PcmRecorder(
             onChunk = { chunk -> liveClient.sendAudio(chunk) },
-            onError = { message -> appendLog("오류", message) }
+            onError = { message -> appendLog("오류", message) },
+            silenceMs = state.vadSilenceMs.toLong(),
+            onVoiceActivity = { speaking, level ->
+                mainHandler.post { state = state.copy(vadSpeaking = speaking, vadLevel = level) }
+            },
+            onSpeechEnd = {
+                mainHandler.post {
+                    state = state.copy(vadSpeaking = false, vadLevel = 0f)
+                    finishAllPartialsOnMain()
+                }
+            }
         )
         if (!newRecorder.start()) {
             appendLog("오류", "마이크를 열지 못했습니다.")
@@ -547,7 +960,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         recorder = newRecorder
-        state = state.copy(session = SessionState.LIVE)
+        state = state.copy(session = SessionState.LIVE, micMuted = false)
         appendLog("시스템", "대화를 시작합니다. 안경에 대고 말해 보세요.")
         if (state.autoPhoto) startPhotoWatcher()
     }
@@ -561,7 +974,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         client = null
 
         stopPhotoWatcher()
-        state = state.copy(session = finalState)
+        stopRestListening()
+        tts.stop()
+        state = state.copy(
+            session = finalState,
+            listening = false,
+            thinking = false,
+            vadSpeaking = false,
+            micMuted = false,
+            usingTts = false,
+            foregroundService = false
+        )
+        AssistantService.stop(getApplication())
+        SessionBridge.live = false
 
         viewModelScope.launch(Dispatchers.Default) {
             runCatching { oldRecorder?.stop() }
@@ -571,7 +996,360 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    // ---------------------------------------------------------------- 사진
+    // ---------------------------------------------------------------- 텍스트 + TTS 폴백
+
+    private fun startRestSession() {
+        state = state.copy(session = SessionState.LIVE, engine = EngineMode.REST)
+        val route = routeManager.startVoiceRoute(state.useBluetooth)
+        state = state.copy(routeLabel = route.label, glassesConnected = route.isBluetooth)
+        tts.streamType = if (route.isBluetooth) {
+            android.media.AudioManager.STREAM_VOICE_CALL
+        } else {
+            android.media.AudioManager.STREAM_MUSIC
+        }
+        appendLog(
+            "시스템",
+            "텍스트 + TTS 방식으로 시작합니다. 말하면 글로 바꿔 제미나이에게 보내고, 답은 음성으로 읽어 줍니다."
+        )
+        if (!(speechInput?.isAvailable() ?: SpeechInput(getApplication()).isAvailable())) {
+            appendLog(
+                "안내",
+                "이 기기에는 음성 인식 기능이 없습니다. 아래 입력창에 글로 물어봐 주세요."
+            )
+        }
+        if (state.autoPhoto) startPhotoWatcher()
+        resumeRestListening()
+    }
+
+    private fun resumeRestListening() {
+        if (state.session != SessionState.LIVE || state.engine != EngineMode.REST) return
+        val input = speechInput ?: SpeechInput(getApplication()).also { speechInput = it }
+        if (!input.isAvailable()) {
+            state = state.copy(listening = false)
+            return
+        }
+        input.start(object : SpeechInput.Listener {
+            override fun onReady() {
+                state = state.copy(listening = true)
+            }
+
+            override fun onPartial(text: String) {
+                state = state.copy(listening = true, vadLevel = 0.4f)
+            }
+
+            override fun onFinal(text: String) {
+                state = state.copy(listening = false, vadLevel = 0f)
+                askRest(text)
+            }
+
+            override fun onLevel(ratio: Float) {
+                state = state.copy(vadLevel = ratio)
+            }
+
+            override fun onError(message: String) {
+                appendLog("안내", message)
+                state = state.copy(listening = false)
+            }
+        }, continuousMode = true)
+        state = state.copy(listening = true)
+    }
+
+    private fun stopRestListening() {
+        speechInput?.stop()
+        state = state.copy(listening = false)
+    }
+
+    private fun askRest(text: String) {
+        val prompt = text.trim()
+        if (prompt.isEmpty()) return
+        val apiKey = state.apiKey.trim()
+        if (apiKey.isEmpty()) {
+            appendLog("오류", "Gemini API 키를 먼저 입력하세요.")
+            return
+        }
+        appendLog("나", prompt)
+        state = state.copy(thinking = true, listening = false)
+        speechInput?.stop()
+
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                GeminiRestClient.generate(
+                    apiKey = apiKey,
+                    model = state.restModel,
+                    systemInstruction = buildSystemInstruction(),
+                    prompt = prompt,
+                    maxOutputTokens = state.answerLength.maxTokens
+                )
+            }
+            state = state.copy(thinking = false)
+            result.onSuccess { reply ->
+                appendLog("제미나이", reply.text, replayable = true)
+                speakWithTts(reply.text)
+            }.onFailure { error ->
+                appendLog("오류", error.message ?: "텍스트 답변을 받지 못했습니다.")
+                if (state.session == SessionState.LIVE) resumeRestListening()
+            }
+        }
+    }
+
+    private fun askRestWithPhoto(uri: Uri, prompt: String) {
+        val apiKey = state.apiKey.trim()
+        if (apiKey.isEmpty()) {
+            appendLog("오류", "Gemini API 키를 먼저 입력하세요.")
+            return
+        }
+        appendLog("시스템", "사진을 준비하는 중…")
+        viewModelScope.launch {
+            val jpeg = withContext(Dispatchers.IO) {
+                ImageUtils.toJpeg(getApplication(), uri)
+            }
+            if (jpeg == null) {
+                appendLog("오류", "사진을 읽지 못했습니다. 사진 접근 권한을 확인하세요.")
+                return@launch
+            }
+            state = state.copy(thinking = true)
+            val result = withContext(Dispatchers.IO) {
+                GeminiRestClient.generate(
+                    apiKey = apiKey,
+                    model = state.restModel,
+                    systemInstruction = buildSystemInstruction(),
+                    prompt = prompt,
+                    jpeg = jpeg,
+                    maxOutputTokens = state.answerLength.maxTokens
+                )
+            }
+            state = state.copy(thinking = false)
+            result.onSuccess { reply ->
+                appendLog("제미나이", reply.text, replayable = true)
+                speakWithTts(reply.text)
+            }.onFailure { error ->
+                appendLog("오류", error.message ?: "사진 답변을 받지 못했습니다.")
+            }
+        }
+    }
+
+    private fun speakWithTts(text: String) {
+        applyVoiceSettings()
+        tts.speak(text)
+    }
+
+    private fun applyVoiceSettings() {
+        tts.applySettings(
+            volume = state.volume,
+            rate = state.speechRate,
+            pitch = state.pitch,
+            voice = state.ttsVoice
+        )
+    }
+
+    /** Live 연결이 계속 실패하면 텍스트+TTS 모드로 자동 전환한다. */
+    private fun maybeFallBackToRest(message: String) {
+        if (state.engine != EngineMode.LIVE) {
+            shutdown(SessionState.ERROR)
+            return
+        }
+        // 이미 대화가 돌고 있었는데 끊긴 경우에는 모드를 바꾸지 않고 다시 시작하게 둔다.
+        if (state.session == SessionState.LIVE) {
+            appendLog("안내", "실시간 대화가 끊겼습니다. '실시간 대화 시작'을 다시 눌러 주세요.")
+            shutdown(SessionState.IDLE)
+            return
+        }
+        val fatalConfigError = listOf("API key", "API 키", "권한", "400", "403", "404")
+            .any { message.contains(it, ignoreCase = true) }
+        if (fatalConfigError || autoFellBack) {
+            shutdown(SessionState.ERROR)
+            return
+        }
+        autoFellBack = true
+        appendLog(
+            "안내",
+            "실시간 음성 연결이 되지 않아 '텍스트 + TTS' 방식으로 자동 전환합니다. " +
+                "계속 문제가 있으면 설정에서 API 키와 모델을 확인해 주세요."
+        )
+        shutdown(SessionState.IDLE)
+        state = state.copy(engine = EngineMode.REST)
+        prefs.edit().putString(KEY_ENGINE, EngineMode.REST.name).apply()
+        viewModelScope.launch {
+            delay(800)
+            startSession()
+        }
+    }
+
+    // ---------------------------------------------------------------- AI 가 스스로 찍는 사진
+
+    private fun handleToolCall(id: String, name: String, argsJson: String) {
+        val reason = runCatching { JSONObject(argsJson).optString("reason") }.getOrNull().orEmpty()
+        appendLog(
+            "시스템",
+            "제미나이가 스스로 판단해 사진을 요청했습니다" + if (reason.isBlank()) "." else " ($reason)"
+        )
+
+        when (name) {
+            "take_photo" -> {
+                if (state.bleState == BleState.CONNECTED && state.bleProtocolSupported) {
+                    pendingToolCall = ToolCall(id, name)
+                    appendLog("시스템", "안경 카메라로 한 장 찍습니다…")
+                    bleClient.captureAiPhoto()
+                    // 응답이 오지 않으면 20초 뒤 실패로 정리한다.
+                    val waiting = pendingToolCall
+                    mainHandler.postDelayed({
+                        if (pendingToolCall === waiting && waiting != null) {
+                            pendingToolCall = null
+                            respondToolCall(
+                                waiting,
+                                JSONObject()
+                                    .put("status", "timeout")
+                                    .put("message", "안경 촬영 응답이 없었습니다. 갤러리 최신 사진을 대신 보냅니다.")
+                            )
+                            analyzeLatestPhoto(silent = true)
+                        }
+                    }, 20_000L)
+                } else {
+                    val photo = MediaStoreUtils.latestPhotoWithin(getApplication(), 300)
+                    if (photo != null) {
+                        val call = ToolCall(id, name)
+                        sendLatestToLive(photo.uri, SELF_CAPTURE_PROMPT) {
+                            respondToolCall(
+                                call,
+                                JSONObject()
+                                    .put("status", "ok")
+                                    .put("message", "가장 최근 갤러리 사진을 함께 보냈습니다. 사진을 보고 답하세요.")
+                            )
+                        }
+                    } else {
+                        respondToolCall(
+                            ToolCall(id, name),
+                            JSONObject()
+                                .put("status", "unavailable")
+                                .put(
+                                    "message",
+                                    "이 안경은 직접 촬영을 지원하지 않고 갤러리에도 최근 사진이 없습니다. " +
+                                        "사용자에게 앱의 '원터치 촬영' 버튼을 눌러 달라고 한국어로 짧게 말하세요."
+                                )
+                        )
+                        appendLog("안내", "최근 사진이 없어 촬영을 대신할 수 없습니다. '📸 원터치 촬영'을 눌러 주세요.")
+                    }
+                }
+            }
+
+            "read_latest_photo" -> {
+                val photo = MediaStoreUtils.latestPhoto(getApplication())
+                if (photo != null) {
+                    val call = ToolCall(id, name)
+                    sendLatestToLive(photo.uri, MANUAL_PHOTO_PROMPT) {
+                        respondToolCall(
+                            call,
+                            JSONObject().put("status", "ok").put("message", "최근 사진을 보냈습니다.")
+                        )
+                    }
+                } else {
+                    respondToolCall(
+                        ToolCall(id, name),
+                        JSONObject().put("status", "unavailable").put("message", "갤러리에 사진이 없습니다.")
+                    )
+                }
+            }
+
+            else -> respondToolCall(
+                ToolCall(id, name),
+                JSONObject().put("status", "unknown").put("message", "지원하지 않는 요청입니다.")
+            )
+        }
+    }
+
+    private fun respondToolCall(call: ToolCall, response: JSONObject) {
+        client?.sendToolResponse(call.id, call.name, response)
+    }
+
+    private fun sendLatestToLive(uri: Uri, prompt: String, onSent: (() -> Unit)? = null) {
+        val liveClient = client
+        if (liveClient == null || state.session != SessionState.LIVE) {
+            appendLog("안내", "대화가 꺼져 있어 사진을 보내지 못했습니다.")
+            return
+        }
+        viewModelScope.launch {
+            val jpeg = withContext(Dispatchers.IO) { ImageUtils.toJpeg(getApplication(), uri) }
+            if (jpeg == null) {
+                appendLog("오류", "사진을 읽지 못했습니다.")
+                onSent?.invoke()
+                return@launch
+            }
+            liveClient.sendImage(jpeg, prompt)
+            appendLog("시스템", "사진을 제미나이에게 보냈습니다 (${jpeg.size / 1024}KB).")
+            onSent?.invoke()
+        }
+    }
+
+    private fun handleGlassesPhoto(jpeg: ByteArray) {
+        val liveClient = client
+        if (liveClient == null || state.session != SessionState.LIVE) {
+            appendLog("안내", "안경 사진을 받았지만 대화가 꺼져 있습니다. 대화를 시작한 뒤 다시 눌러 주세요.")
+            return
+        }
+        val pending = pendingToolCall
+        if (pending != null) {
+            pendingToolCall = null
+            liveClient.sendImage(jpeg, SELF_CAPTURE_PROMPT)
+            respondToolCall(
+                pending,
+                JSONObject().put("status", "ok").put("message", "사진을 찍어 함께 보냈습니다. 사진을 보고 답하세요.")
+            )
+            appendLog("시스템", "안경 사진을 받아 제미나이에게 보냈습니다 (${jpeg.size / 1024}KB).")
+            return
+        }
+        liveClient.sendImage(jpeg, GLASSES_PHOTO_PROMPT)
+        appendLog("시스템", "안경 사진을 받아 제미나이에게 보냈습니다 (${jpeg.size / 1024}KB).")
+    }
+
+    // ---------------------------------------------------------------- 원터치 촬영·사진
+
+    /**
+     * 원터치 촬영: 안경이 직접 촬영을 지원하면 안경으로, 아니면 갤러리 최신 사진으로,
+     * 둘 다 없으면 UI 가 카메라를 열도록 [CaptureOutcome.NEEDS_CAMERA] 를 돌려준다.
+     */
+    fun captureOneTouch(fromGlassesButton: Boolean = false): CaptureOutcome {
+        if (state.session != SessionState.LIVE) {
+            appendLog(
+                "안내",
+                if (fromGlassesButton) "안경 버튼: 대화를 먼저 시작합니다. 다시 누르면 사진을 찍습니다."
+                else "대화를 먼저 시작해야 사진을 물어볼 수 있습니다."
+            )
+            if (fromGlassesButton) startSession()
+            return CaptureOutcome.NOT_READY
+        }
+        if (state.bleState == BleState.CONNECTED && state.bleProtocolSupported) {
+            appendLog("시스템", "📸 안경 카메라로 한 장 찍습니다…")
+            bleClient.captureAiPhoto()
+            return CaptureOutcome.GLASSES
+        }
+        val photo = MediaStoreUtils.latestPhotoWithin(getApplication(), 180)
+        if (photo != null) {
+            appendLog("시스템", "📸 방금 찍힌 사진을 찾아 보냅니다 (${photo.displayName}).")
+            sendPhoto(photo.uri, SELF_CAPTURE_PROMPT)
+            return CaptureOutcome.LATEST_GALLERY
+        }
+        if (!PhotoPermissions.hasFullAccess(getApplication())) {
+            appendLog("안내", "사진 접근 권한이 없어 갤러리 사진을 찾지 못했습니다.")
+        } else {
+            appendLog("안내", "최근 사진이 없어 카메라를 엽니다.")
+        }
+        return CaptureOutcome.NEEDS_CAMERA
+    }
+
+    /** 갤러리 최신 사진을 그대로 분석한다. */
+    fun analyzeLatestPhoto(silent: Boolean = false) {
+        val photo = MediaStoreUtils.latestPhoto(getApplication())
+        if (photo == null) {
+            appendLog("안내", "갤러리에서 사진을 찾지 못했습니다. 사진 접근 권한을 확인해 주세요.")
+            return
+        }
+        if (!silent) appendLog("시스템", "최신 사진(${photo.displayName})을 분석합니다.")
+        if (state.session == SessionState.LIVE && state.engine == EngineMode.LIVE) {
+            sendLatestToLive(photo.uri, SELF_CAPTURE_PROMPT)
+        } else {
+            askRestWithPhoto(photo.uri, MANUAL_PHOTO_PROMPT)
+        }
+    }
 
     private fun startPhotoWatcher() {
         if (photoWatcher != null) return
@@ -600,13 +1378,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (!state.autoPhoto) return
         if (state.session != SessionState.LIVE) return
 
-        val liveClient = client ?: return
         val now = System.currentTimeMillis()
-        if (now - lastAutoPhotoAt < 4_000L) return // 연속 촬영 시 과도한 전송 방지
+        if (now - lastAutoPhotoAt < 4_000L) return
         lastAutoPhotoAt = now
 
         appendLog("시스템", "새 사진을 찾았습니다. 제미나이에게 보내는 중…")
 
+        if (state.engine == EngineMode.REST) {
+            askRestWithPhoto(uri, AUTO_PHOTO_PROMPT)
+            return
+        }
+
+        val liveClient = client ?: return
         viewModelScope.launch {
             val jpeg = withContext(Dispatchers.IO) {
                 ImageUtils.toJpeg(getApplication(), uri)
@@ -622,8 +1405,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 갤러리에서 고른 사진 / 방금 찍은 사진을 대화에 보낸다. */
     fun sendPhoto(uri: Uri, prompt: String = MANUAL_PHOTO_PROMPT) {
+        if (state.session != SessionState.LIVE) {
+            appendLog("안내", "대화를 먼저 시작해야 사진을 보낼 수 있습니다.")
+            return
+        }
+        if (state.engine == EngineMode.REST) {
+            askRestWithPhoto(uri, prompt)
+            return
+        }
         val liveClient = client
-        if (liveClient == null || state.session != SessionState.LIVE) {
+        if (liveClient == null) {
             appendLog("안내", "대화를 먼저 시작해야 사진을 보낼 수 있습니다.")
             return
         }
@@ -653,6 +1444,100 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         appendLog("안내", "대화를 먼저 시작해야 사진을 제미나이에게 보낼 수 있습니다.")
     }
 
+    // ---------------------------------------------------------------- 글 입력
+
+    /** 설정 화면의 입력창에서 글로 물어보기. Live 면 그대로, 아니면 REST 로 보낸다. */
+    fun askText(text: String) {
+        val prompt = text.trim()
+        if (prompt.isEmpty()) return
+        val liveClient = client
+        if (state.session == SessionState.LIVE && state.engine == EngineMode.LIVE && liveClient != null) {
+            appendLog("나", prompt)
+            liveClient.sendText(prompt)
+            state = state.copy(thinking = true)
+            return
+        }
+        askRest(prompt)
+    }
+
+    // ---------------------------------------------------------------- 대화 기록
+
+    fun clearLog() {
+        state = state.copy(log = emptyList())
+        conversationStore.clear()
+    }
+
+    /** AI 답변을 다시 들려준다 (대화 기록의 '다시 듣기'). */
+    fun replayEntry(entry: LogEntry) {
+        if (entry.text.isBlank()) return
+        if (entry.tag != "제미나이") {
+            appendLog("안내", "다시 듣기는 AI 답변에서만 쓸 수 있습니다.")
+            return
+        }
+        appendLog("시스템", "🔊 '${entry.time}' 답변을 다시 들려줍니다.")
+        speakWithTts(entry.text)
+    }
+
+    /** 가장 최근 AI 답변을 다시 듣는다. */
+    fun replayLastAnswer() {
+        val last = state.log.lastOrNull { it.tag == "제미나이" && it.text.isNotBlank() }
+        if (last == null) {
+            appendLog("안내", "아직 AI 답변이 없습니다.")
+            return
+        }
+        replayEntry(last)
+    }
+
+    private fun restoreConversation() {
+        val rows = conversationStore.loadLast(80)
+        if (rows.isEmpty()) return
+        val entries = rows.map { row ->
+            LogEntry(nextLogId++, row.tag, row.text, row.time, replayable = row.tag == "제미나이")
+        }
+        state = state.copy(log = entries.takeLast(MAX_LOG))
+    }
+
+    private fun appendLog(tag: String, text: String, replayable: Boolean = false) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            appendLogOnMain(tag, text, replayable)
+        } else {
+            mainHandler.post { appendLogOnMain(tag, text, replayable) }
+        }
+    }
+
+    private fun appendLogOnMain(tag: String, text: String, replayable: Boolean = false) {
+        val time = nowText()
+        val entry = LogEntry(nextLogId++, tag, text, time, replayable = replayable)
+        state = state.copy(log = (state.log + entry).takeLast(MAX_LOG))
+        if (tag == "나" || tag == "제미나이") {
+            conversationStore.append(time, tag, text)
+        }
+    }
+
+    private fun appendPartialOnMain(tag: String, delta: String) {
+        val log = state.log
+        val last = log.lastOrNull()
+        if (last != null && last.partial && last.tag == tag) {
+            state = state.copy(log = log.dropLast(1) + last.copy(text = last.text + delta))
+        } else {
+            val entry = LogEntry(nextLogId++, tag, delta, nowText(), partial = true)
+            state = state.copy(log = (log + entry).takeLast(MAX_LOG))
+        }
+    }
+
+    private fun finishAllPartialsOnMain() {
+        val partials = state.log.filter { it.partial }
+        if (partials.isEmpty()) return
+        val finished = state.log.map {
+            if (it.partial) it.copy(partial = false, replayable = it.tag == "제미나이") else it
+        }
+        state = state.copy(log = finished)
+        // 완성된 문장만 기록에 남긴다.
+        finished.filter { entry ->
+            partials.any { it.id == entry.id } && (entry.tag == "나" || entry.tag == "제미나이")
+        }.forEach { conversationStore.append(it.time, it.tag, it.text) }
+    }
+
     /** 사용자가 한 말 조각에서 '멈춰'·'찍어' 같은 음성 명령을 찾아 처리한다. */
     private fun handleVoiceCommands(delta: String) {
         val text = delta.lowercase(Locale.KOREA)
@@ -663,12 +1548,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 suppressPlayback = true
                 lastStopAtMs = System.currentTimeMillis()
                 player?.flush()
+                tts.stop()
                 appendLog("시스템", "🔇 말소리에서 멈춤 요청을 듣고 재생을 멈췄습니다.")
             }
             return
         }
 
-        // 멈춘 뒤에 새로 말을 시작하면 다시 들리게 한다.
         if (suppressPlayback && System.currentTimeMillis() - lastStopAtMs > 1_200L) {
             suppressPlayback = false
         }
@@ -716,55 +1601,32 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         refreshPhotoPermission()
     }
 
-    // ---------------------------------------------------------------- 로그
-
-    fun clearLog() {
-        state = state.copy(log = emptyList())
-    }
-
-    private fun appendLog(tag: String, text: String) {
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            appendLogOnMain(tag, text)
-        } else {
-            mainHandler.post { appendLogOnMain(tag, text) }
-        }
-    }
-
-    private fun appendLogOnMain(tag: String, text: String) {
-        val entry = LogEntry(nextLogId++, tag, text)
-        state = state.copy(log = (state.log + entry).takeLast(MAX_LOG))
-    }
-
-    private fun appendPartialOnMain(tag: String, delta: String) {
-        val log = state.log
-        val last = log.lastOrNull()
-        if (last != null && last.partial && last.tag == tag) {
-            state = state.copy(log = log.dropLast(1) + last.copy(text = last.text + delta))
-        } else {
-            val entry = LogEntry(nextLogId++, tag, delta, partial = true)
-            state = state.copy(log = (log + entry).takeLast(MAX_LOG))
-        }
-    }
-
-    private fun finishAllPartialsOnMain() {
-        if (state.log.none { it.partial }) return
-        state = state.copy(log = state.log.map { if (it.partial) it.copy(partial = false) else it })
+    fun onNotificationDenied() {
+        appendLog(
+            "안내",
+            "알림 권한이 없어 '화면 꺼짐' 상태를 알려 주는 알림이 보이지 않습니다. " +
+                "설정 > 앱 > M88 제미나이 > 알림에서 허용하면 백그라운드 상태를 볼 수 있습니다."
+        )
     }
 
     // ---------------------------------------------------------------- 기타
 
     private fun buildSystemInstruction(): String {
+        val length = state.answerLength
         val common = """
-            - 항상 자연스러운 한국어 존댓말로, 짧고 분명하게 말한다. 기본은 두세 문장.
+            - 항상 자연스러운 한국어 존댓말로, 짧고 분명하게 말한다.
             - 사용자는 밖에서 걸으면서 말할 수 있다. 목록은 세 개 이하로 짧게.
             - 화면이 없으므로 글머리표, 이모지, 마크다운 기호를 소리 내어 읽지 말고 자연스러운 말로 전한다.
             - 모르는 것은 모른다고 말하고, 확인이 필요하면 짧게 되묻는다.
+            - ${length.instruction}
+            - 사용자가 "이거 뭐야", "앞에 뭐 있어", "이거 읽어 줘" 처럼 지금 보는 것을 물으면
+              스스로 take_photo 함수를 불러 사진을 확인한 뒤 답한다. 사진은 잠시 뒤 따로 도착한다.
+            - 방금 사진을 받았다면 사진을 본 내용을 먼저 한 문장으로 요약하고, 이어서 질문에 답한다.
         """.trimIndent()
 
         val role = when (state.mode) {
             AssistantMode.ASSISTANT -> """
                 너는 사용자가 쓰는 M88 스마트 안경을 통해 실시간으로 대화하는 한국어 AI 비서다.
-                - 사진을 받으면 무엇이 보이는지 먼저 간단히 요약하고, 이어서 사용자가 물은 것에 답한다.
                 - 사물, 메뉴판, 약 봉투나 성분표, 손글씨 메모를 잘 읽어 준다. 가격·성분·주의사항은 특히 또박또박 전한다.
                 - 설명을 마친 뒤 환율, 길, 영업시간 같은 추가 질문을 이어서 받아도 좋다는 것을 짧게 알려 준다.
             """.trimIndent()
@@ -785,17 +1647,30 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 - 계산 과정의 중간 결과를 말해 주고, 마지막에 정답을 분명하게 말한다.
                 - 사용자가 다시 물으면 더 쉬운 방법으로 설명해 준다.
             """.trimIndent()
+
+            AssistantMode.CUSTOM -> state.customPrompt.trim().ifBlank {
+                "너는 사용자의 M88 스마트 안경에서 함께 대화하는 한국어 AI 비서다. 사용자의 요청에 정확하고 짧게 답한다."
+            }
         }
 
         return role + "\n" + common
     }
 
     fun nowText(): String =
-        SimpleDateFormat("HH:mm", Locale.KOREA).format(Date())
+        SimpleDateFormat("HH:mm:ss", Locale.KOREA).format(Date())
+
+    private fun hasRecordPermission(): Boolean =
+        androidx.core.content.ContextCompat.checkSelfPermission(
+            getApplication(),
+            android.Manifest.permission.RECORD_AUDIO
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
 
     override fun onCleared() {
         super.onCleared()
+        if (SessionBridge.actions === bridgeActions) SessionBridge.actions = null
         stopPhotoWatcher()
+        runCatching { speechInput?.destroy() }
+        runCatching { tts.shutdown() }
         runCatching { bleClient.close() }
         runCatching { recorder?.stop() }
         runCatching { player?.stop() }

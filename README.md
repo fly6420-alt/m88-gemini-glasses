@@ -25,7 +25,15 @@ M88 AI 스마트 안경을 **Google Gemini Live API**와 연결해서, 안경 �
 | **새 사진 자동 설명 (기본 켜짐)** | 안경으로 찍어 갤러리에 들어온 사진을 자동 감지 → 제미나이가 바로 설명 |
 | 갤러리 사진 질문 | 이미 있는 사진을 골라 "이거 뭐야?" 질문 |
 | 지금 화면 물어보기 | 휴대폰 카메라 앱으로 바로 찍어서 질문 |
-| 대화 기록 | 사용자가 한 말 / 제미나이가 한 말을 화면에 자막처럼 표시 |
+| 대화 기록 | 사용자가 한 말 / 제미나이가 한 말을 **시각과 함께** 남기고, AI 답변은 **🔊 다시 듣기** |
+| **AI 가 스스로 촬영 판단** | "이거 뭐야" 처럼 눈으로 봐야 답할 수 있는 질문이면 AI 가 `take_photo` 함수를 스스로 호출해 사진을 찍고 분석합니다 |
+| **안경 버튼으로 비서 호출** | 안경(블루투스) 버튼 한 번 → AI 비서 부르기/마이크 켜고 끄기, 두 번 → 즉시 촬영 |
+| **말끝 자동 감지(VAD)** | 무음이 얼마나 이어지면 말이 끝난 것인지 300~2000ms 로 조절 (내 목소리 세기도 화면에 표시) |
+| **백그라운드 실행** | 포그라운드 서비스 + 알림 + 절전 방지로 **화면을 꺼도 대화가 계속**됩니다 |
+| **블루투스 자동 재연결** | 안경 BLE 가 끊기면 스스로 다시 붙고, 오디오 경로가 휴대폰으로 돌아가도 다시 잡습니다 |
+| **텍스트 + TTS 폴백** | 실시간 음성 연결이 막히면 음성 인식 → Gemini REST → 음성 합성으로 자동 전환 |
+| **AI 설정** | 실시간/일반 모델 선택, 답변 길이(짧게·보통·길게), 내가 쓴 시스템 프롬프트 |
+| **목소리 설정** | Gemini 음성 10종, 음량 슬라이더, 말하기 속도·음높이, 기기 TTS 목소리 |
 | API 키 저장 | SharedPreferences에 저장(이 기기에만) |
 
 ---
@@ -167,6 +175,43 @@ M88 안경은 두 가지 방식으로 앱과 연결됩니다. **둘 다 켜 두�
 - **🖼 갤러리 사진** — 저장된 사진을 골라 질문
 - **📷 지금 화면 물어보기** — 휴대폰 카메라 앱이 열리고, 찍은 사진을 바로 전송
 
+### 6-8. AI 설정 (🧠 카드)
+- **연결 방식**: `실시간 음성`(Gemini Live) 또는 `텍스트 + TTS`(음성 인식 → REST → 음성 합성)
+  - 실시간 연결이 계속 실패하면 **자동으로 텍스트 + TTS 로 넘어갑니다**
+- **실시간 음성 모델**: 2.5 Flash 네이티브 오디오(기본) / 2.5 Flash Live / 2.0 Flash Live … 직접 입력도 가능
+- **일반(텍스트) 모델**: 2.5 Flash / 2.5 Pro / 2.0 Flash / 2.0 Flash Lite
+  - **이 키로 쓸 수 있는 모델 확인 →** 을 누르면 실제 목록을 받아 옵니다
+- **답변 길이**: ⚡ 짧게 / 🙂 보통 / 📝 길게 — 시스템 프롬프트와 최대 토큰에 함께 반영
+- **말끝 감지(무음)**: 300~2000ms. 짧게 하면 빨리, 길게 하면 천천히 말해도 끊기지 않습니다
+- **화면이 꺼져도 계속 실행**, **블루투스 자동 재연결** 스위치
+
+### 6-9. 목소리 · 음량 · 속도 (🎚 카드)
+- **AI 목소리**: Aoede(기본) · Kore · Leda · Zephyr · Puck · Charon · Fenrir · Orus · Enceladus · Autonoe
+- **음량**: 0~100% (실시간 대화 재생과 '다시 듣기'에 적용)
+- **말하기 속도 / 음높이**: 기기 음성 합성(TTS)에 적용
+- **TTS 목소리**: 기기에 설치된 한국어 목소리 중에서 선택
+- 목소리·답변 길이를 바꾸면 대화 중일 때 약 1초 뒤 자동으로 다시 연결되어 적용됩니다
+
+### 6-10. 안경 버튼과 백그라운드 실행
+- **안경 버튼 한 번** → AI 비서 부르기(대화가 꺼져 있으면 시작), 대화 중이면 마이크 켜고 끄기
+- **안경 버튼 두 번** → 즉시 촬영해서 분석
+- **📞 통화 버튼(KEYCODE_CALL)** → 한 번에 AI 비서 호출
+- 화면이 켜져 있을 때는 앱이, 꺼져 있을 때는 **포그라운드 서비스의 MediaSession** 이 버튼을 받습니다
+- **화면이 꺼져도 계속 실행** 이 켜져 있으면 상단 알림에 **🔇 멈추기 / 📸 촬영 / ⏹ 종료** 버튼이 생기고,
+  화면을 꺼도 `PARTIAL_WAKE_LOCK` 으로 대화가 이어집니다
+- 앱을 최근 목록에서 지우면 대화도 함께 끝납니다
+
+### 6-11. 대화 기록과 다시 듣기
+- 모든 발화가 **시각(HH:mm:ss)** 과 함께 기록되고 기기에 파일로 남아 앱을 다시 켜도 최근 대화가 보입니다
+- AI 답변 아래 **🔊 다시 듣기** — 그 답변을 TTS 로 다시 읽어 줍니다
+- 위쪽 **🔊 다시 듣기** 버튼은 가장 최근 AI 답변을 다시 들려줍니다
+
+### 6-12. 원터치 촬영 (📸)
+**📸 원터치로 찍고 물어보기** 한 번이면 다음 순서로 알아서 처리합니다.
+1. 안경이 BLE 직접 촬영을 지원하면 → 안경으로 촬영
+2. 아니면 3분 안에 찍힌 갤러리 사진이 있으면 → 그 사진 분석
+3. 둘 다 없으면 → 휴대폰 카메라 앱을 열어 찍고 바로 분석
+
 ---
 
 ## 7. BLE 직접 촬영 프로토콜 (개발 메모)
@@ -205,7 +250,10 @@ HeyCyan/Oudmon 계열 안경의 Large Data(직렬 포트) 채널을 역공학한
 | 근처 기기 — 연결 (`BLUETOOTH_CONNECT`, Android 12+) | 연결된 안경 이름 확인, BLE 연결, 통화(SCO) 경로 전환 |
 | 위치 (`ACCESS_FINE_LOCATION`, Android 11 이하만) | 그 버전에서 BLE 검색에 필요 |
 | 사진 (`READ_MEDIA_IMAGES` / `READ_EXTERNAL_STORAGE`) | 새 사진 자동 설명 — 갤러리에 새로 추가된 사진 읽기 |
-| 인터넷 | Gemini Live WebSocket 연결 |
+| 포그라운드 서비스 (`FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_MICROPHONE`) | 화면이 꺼져도 마이크 대화를 계속하기 위해 |
+| 절전 방지 (`WAKE_LOCK`) | 화면이 꺼진 동안 CPU 가 잠들지 않게 |
+| 알림 (`POST_NOTIFICATIONS`, Android 13+) | 대화 중임을 알리고 멈추기·촬영·종료 버튼을 알림에 표시 |
+| 인터넷 | Gemini Live WebSocket·REST 연결 |
 | 오디오 설정 변경 (`MODIFY_AUDIO_SETTINGS`) | 통화 모드/SCO 전환 |
 
 ---
@@ -242,47 +290,60 @@ m88-gemini-glasses/
         ├── AndroidManifest.xml
         ├── res/… (테마, 아이콘, file_paths.xml)
         └── java/com/m88/gemini/
-            ├── MainActivity.kt            # Compose 진입점
-            ├── MainViewModel.kt           # 세션/모드/권한/로그/BLE/사진 상태 관리
+            ├── MainActivity.kt            # Compose 진입점 + 안경 버튼(onKeyDown) + 알림 권한
+            ├── MainViewModel.kt           # 세션/모드/설정/로그/BLE/사진/AI 함수호출 상태 관리
+            ├── settings/
+            │   └── Settings.kt            # 답변 길이·모델·목소리 선택지
             ├── audio/
-            │   ├── AudioRouteManager.kt   # 안경(블루투스) 오디오 경로 전환
-            │   ├── PcmRecorder.kt         # 16kHz 마이크 캡처
-            │   └── PcmPlayer.kt           # 24kHz 재생 + 끼어들기/말 멈추기 flush
+            │   ├── AudioRouteManager.kt   # 안경(블루투스) 오디오 경로 전환 + 자동 복구
+            │   ├── PcmRecorder.kt         # 16kHz 마이크 캡처 + VAD + 음소거
+            │   ├── PcmPlayer.kt           # 24kHz 재생 + 끼어들기/말 멈추기 flush + 음량
+            │   ├── VoiceActivityDetector.kt # 무음(말끝) 자동 감지
+            │   └── TtsSpeaker.kt          # 안드로이드 TTS(폴백 출력·다시 듣기)
+            ├── speech/
+            │   └── SpeechInput.kt         # 음성 인식(SpeechRecognizer) — 텍스트+TTS 모드
+            ├── service/
+            │   ├── AssistantService.kt    # 포그라운드 서비스 + 알림 + WakeLock + MediaSession
+            │   ├── MediaButtonDispatcher.kt # 안경 버튼 한 번/두 번 구분
+            │   └── SessionBridge.kt       # 서비스 ↔ ViewModel 연결
             ├── ble/
             │   ├── GlassesProtocol.kt     # 0xBC 프레임, CRC16-MODBUS, 재조립, JPEG 추출
-            │   └── GlassesBleClient.kt    # BLE 스캔·연결·GATT 진단·AI 사진 촬영
+            │   └── GlassesBleClient.kt    # BLE 스캔·연결·GATT 진단·AI 사진 촬영·자동 재연결
             ├── gemini/
-            │   └── GeminiLiveClient.kt    # BidiGenerateContent WebSocket
+            │   ├── GeminiLiveClient.kt    # BidiGenerateContent WebSocket + 함수 호출
+            │   └── GeminiRestClient.kt    # generateContent (텍스트+TTS 폴백)
             ├── media/
             │   ├── PhotoWatcher.kt        # 새 사진 감지 (ContentObserver)
             │   └── PhotoPermissions.kt    # 사진 권한 처리
             ├── util/
-            │   └── ImageUtils.kt          # 사진 축소/회전 → JPEG
+            │   ├── ImageUtils.kt          # 사진 축소/회전 → JPEG
+            │   ├── MediaStoreUtils.kt     # 갤러리 최신 사진 조회
+            │   └── ConversationStore.kt   # 대화 기록 파일 저장/복원
             └── ui/
-                ├── MainScreen.kt          # 화면 전체 (모드 칩, 말 멈추기, BLE 카드, 진단 창)
+                ├── MainScreen.kt          # 화면 전체 (모드, AI 설정, 음성 설정, BLE 카드, 기록)
                 └── theme/Theme.kt
 ```
 
 ### 통신 요약
-- Gemini: `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=…`
+- Gemini Live: `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=…`
   - 보냄: `realtimeInput.audio` (mimeType `audio/pcm;rate=16000`, base64) / 사진은 `clientContent` + `turnComplete`
-  - 받음: `serverContent.modelTurn.parts[].inlineData.data` (24kHz PCM base64), `interrupted`, `inputTranscription` / `outputTranscription`, `turnComplete`
+  - 보냄: `toolResponse` (AI 가 `take_photo` 를 호출하면 촬영 결과를 돌려줌)
+  - 설정: `speechConfig`(목소리·ko-KR), `realtimeInputConfig.automaticActivityDetection.silenceDurationMs`(말끝 감지),
+    `inputAudioTranscription` / `outputAudioTranscription`, `contextWindowCompression`
+  - 받음: `serverContent.modelTurn.parts[].inlineData.data` (24kHz PCM base64), `interrupted`, `inputTranscription` / `outputTranscription`, `turnComplete`, `toolCall`
+- Gemini REST(폴백): `POST https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent`
 - 안경: BLE `de5bf72a`/`de5bf729` 에 `0xBC` 프레임 (위 7장)
 
 ---
 
 ## 11. 빌드 확인에 대한 메모
 
-이 프로젝트를 만든 작업 환경에는 **JDK/Android SDK가 설치되어 있지 않아 여기서 컴파일(APK 빌드)을 돌리지 못했습니다.**
-대신 다음을 스크립트로 확인했습니다.
+이번 버전은 **JDK 17 + Android SDK 로컬에서 `./gradlew assembleDebug` 빌드까지 통과**한 뒤 올렸습니다.
+(기존 1.1 은 작업 환경에 SDK 가 없어 구조 검사만 했습니다.)
 
-- Kotlin 파일별 괄호·문자열 균형 검사 (주석/문자열 제외 카운트)
-- `AndroidManifest.xml` 및 `res/**/*.xml` XML 파싱
-- `MainScreen` ↔ `MainViewModel` ↔ `UiState` ↔ `GlassesBleClient.Listener` 심볼 교차 검사
-- `0xBC` 프레임/CRC16/재조립/JPEG 추출 로직을 같은 알고리즘으로 포팅해 자체 테스트
-  (CRC-16/MODBUS 표준 체크값 `"123456789" → 0x4B37`, 20바이트씩 쪼갠 썸네일 재조립, 쓰레기 바이트 건너뛰기 등)
-
-APK는 들어 있지 않습니다. Android Studio에서 처음 여는 시점에 Gradle 동기화와 빌드가 이루어지며,
-만약 빌드 오류가 나면 메시지를 알려 주시면 바로 고쳐 드리겠습니다.
+- 로컬 빌드: `BUILD SUCCESSFUL`, 경고는 `MediaSession.FLAG_HANDLES_*` deprecation 뿐
+- 푸시하면 GitHub Actions(`.github/workflows/build-apk.yml`)가 같은 커밋을 다시 빌드해
+  Release `latest` 의 `m88-gemini-glasses.apk` 를 갱신합니다
 
 의존성 버전: AGP 8.7.3 / Gradle 8.9 / Kotlin 2.0.21 / Compose BOM 2024.10.01 / OkHttp 4.12.0
+(이번 버전은 **새 라이브러리를 추가하지 않았습니다** — 모두 androidx.core / 표준 Android API 사용)

@@ -6,6 +6,12 @@
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
 
+    <!-- 화면을 꺼도 대화를 계속하기 위한 포그라운드 서비스 + 절전 방지 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
     <!-- Android 11 이하: 예전 블루투스 권한 -->
     <uses-permission
         android:name="android.permission.BLUETOOTH"
@@ -26,6 +32,8 @@
         android:name="android.permission.BLUETOOTH_SCAN"
         android:usesPermissionFlags="neverForLocation"
         tools:targetApi="s" />
+
+    <!-- 안경 버튼(미디어 버튼)으로 AI 비서 부르기 -->
 
     <!-- Android 11 이하에서만 BLE 검색에 위치 권한이 필요하다 -->
     <uses-permission
@@ -56,6 +64,16 @@
         android:name="android.hardware.camera"
         android:required="false" />
 
+    <!-- 안드로이드 11+ 패키지 공개: 음성 인식 서비스·카메라 앱을 찾을 수 있게 한다 -->
+    <queries>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+        <intent>
+            <action android:name="android.media.action.IMAGE_CAPTURE" />
+        </intent>
+    </queries>
+
     <application
         android:allowBackup="true"
         android:icon="@mipmap/ic_launcher"
@@ -67,13 +85,25 @@
             android:name=".MainActivity"
             android:exported="true"
             android:label="@string/app_name"
+            android:launchMode="singleTop"
             android:theme="@style/Theme.M88Gemini"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- 안경(블루투스) 버튼으로 앱을 바로 열 수 있게 -->
+            <intent-filter>
+                <action android:name="android.intent.action.VOICE_COMMAND" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
         </activity>
+
+        <!-- 화면이 꺼져도 대화를 유지하는 포그라운드 서비스 (안경 버튼·알림 처리) -->
+        <service
+            android:name=".service.AssistantService"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
 
         <!-- '지금 화면 물어보기' 촬영본을 카메라 앱에 안전하게 넘기기 위한 FileProvider -->
         <provider

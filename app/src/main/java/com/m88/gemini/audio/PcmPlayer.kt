@@ -27,6 +27,20 @@ class PcmPlayer {
     @Volatile
     private var running = false
 
+    /** 0.0 ~ 1.0 재생 음량 (설정 화면 슬라이더) */
+    @Volatile
+    private var volume: Float = 1.0f
+
+    fun setVolume(value: Float) {
+        volume = value.coerceIn(0f, 1f)
+        runCatching { audioTrack?.setVolume(volume) }
+    }
+
+    fun currentVolume(): Float = volume
+
+    /** 재생 큐에 남은 소리가 있는지 */
+    val pending: Boolean get() = running && queue.isNotEmpty()
+
     fun start(): Boolean {
         if (running) return true
 
@@ -73,6 +87,7 @@ class PcmPlayer {
         running = true
         try {
             track.play()
+            runCatching { track.setVolume(volume) }
         } catch (e: Exception) {
             Log.w(TAG, "AudioTrack play 실패", e)
             stop()

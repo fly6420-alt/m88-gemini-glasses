@@ -31,6 +31,7 @@ class GeminiLiveClient(private val listener: Listener) {
         fun onInputTranscript(text: String)
         fun onOutputTranscript(text: String)
         fun onTurnComplete()
+        fun onToolCall(id: String, name: String, argsJson: String)
         fun onClosed(reason: String)
         fun onError(message: String)
         fun onNotice(message: String)
@@ -110,10 +111,17 @@ class GeminiLiveClient(private val listener: Listener) {
 
     val isReady: Boolean get() = ready
 
-    fun connect(apiKey: String, model: String, systemInstruction: String, voiceName: String = "Aoede") {
+    fun connect(
+        apiKey: String,
+        model: String,
+        systemInstruction: String,
+        voiceName: String = "Aoede",
+        silenceDurationMs: Int = 800,
+        enableToolCalls: Boolean = true
+    ) {
         closeNotified = false
         ready = false
-        pendingSetup = buildSetup(model, systemInstruction, voiceName).toString()
+        pendingSetup = buildSetup(model, systemInstruction, voiceName, silenceDurationMs, enableToolCalls).toString()
 
         val url = WS_BASE + "?key=" + URLEncoder.encode(apiKey, "UTF-8")
         val request = try {
@@ -125,7 +133,13 @@ class GeminiLiveClient(private val listener: Listener) {
         webSocket = httpClient.newWebSocket(request, socketListener)
     }
 
-    private fun buildSetup(model: String, systemInstruction: String, voiceName: String): JSONObject {
+    private fun buildSetup(
+        model: String,
+        systemInstruction: String,
+        voiceName: String,
+        silenceDurationMs: Int,
+        enableToolCalls: Boolean
+    ): JSONObject {
         val modelName = if (model.startsWith("models/")) model else "models/$model"
 
         val generationConfig = JSONObject().apply {
@@ -157,8 +171,22 @@ class GeminiLiveClient(private val listener: Listener) {
             put("generationConfig", generationConfig)
             put(
                 "realtimeInputConfig",
-                JSONObject().put("activityHandling", "START_OF_ACTIVITY_INTERRUPTS")
+                JSONObject().apply {
+                    put("activityHandling", "START_OF_ACTIVITY_INTERRUPTS")
+                    // 말끝(무음) 판정 길이 — 앱의 VAD 설정과 같은 값을 서버에 알려 준다.
+                    put(
+                        "automaticActivityDetection",
+                        JSONObject().apply {
+                            put("disabled", false)
+                            put("silenceDurationMs", silenceDurationMs.coerceIn(300, 3000))
+                            put("prefixPaddingMs", 300)
+                        }
+                    )
+                }
             )
+            if (enableToolCalls) {
+                put("tools", buildTools())
+            }
             // 사용자가 한 말/제미나이가 한 말을 텍스트로도 받아 화면에 보여준다.
             put("inputAudioTranscription", JSONObject())
             put("outputAudioTranscription", JSONObject())
@@ -173,6 +201,59 @@ class GeminiLiveClient(private val listener: Listener) {
         }
 
         return JSONObject().put("setup", setup)
+    }
+
+    /**
+     * AI 가 스스로 판단해 사진을 찍게 하는 함수 선언.
+     * 모델이 "지금 앞에 뭐가 있는지 봐야겠다"고 판단하면 take_photo 를 호출하고,
+     * 앱이 실제로 사진을 찍어 toolResponse 로 결과를 돌려준다.
+     */
+    private fun buildTools(): JSONArray {
+        val takePhoto = JSONObject().apply {
+            put("name", "take_photo")
+            put(
+                "description",
+                "사용자가 지금 보고 있는 사물, 간판, 메뉴판, 글자 등을 눈으로 확인해야 답할 수 있을 때 " +
+                    "스스로 호출한다. 앱이 안경 카메라나 휴대폰 카메라(또는 갤러리 최신 사진)로 한 장 찍어 " +
+                    "이미지를 함께 보내 주므로, 호출 뒤에는 잠시 기다렸다가 사진을 보고 답한다."
+            )
+            put(
+                "parameters",
+                JSONObject().apply {
+                    put("type", "OBJECT")
+                    put(
+                        "properties",
+                        JSONObject().apply {
+                            put(
+                                "reason",
+                                JSONObject().apply {
+                                    put("type", "STRING")
+                                    put("description", "왜 사진이 필요한지 한국어로 짧게")
+                                }
+                            )
+                        }
+                    )
+                    put("required", JSONArray().put("reason"))
+                }
+            )
+        }
+
+        val latestPhoto = JSONObject().apply {
+            put("name", "read_latest_photo")
+            put(
+                "description",
+                "사용자가 방금 안경으로 사진을 찍었거나 갤러리에 새 사진이 있을 때, 새로 찍지 않고 " +
+                    "가장 최근 사진을 읽어 설명한다."
+            )
+            put("parameters", JSONObject().apply { put("type", "OBJECT"); put("properties", JSONObject()) })
+        }
+
+        return JSONArray().put(
+            JSONObject().put(
+                "functionDeclarations",
+                JSONArray().put(takePhoto).put(latestPhoto)
+            )
+        )
     }
 
     /** 마이크 PCM(16kHz/16bit/모노) 한 조각을 보낸다. */
@@ -223,6 +304,39 @@ class GeminiLiveClient(private val listener: Listener) {
         }
 
         send(JSONObject().put("clientContent", clientContent).toString())
+    }
+
+    /** 텍스트만 보내 한 번 응답을 요청한다 (화면 키보드 입력, 폴백 공통). */
+    fun sendText(text: String) {
+        if (text.isBlank()) return
+        val parts = JSONArray().put(JSONObject().put("text", text))
+        val clientContent = JSONObject().apply {
+            put(
+                "turns",
+                JSONArray().put(
+                    JSONObject().apply {
+                        put("role", "user")
+                        put("parts", parts)
+                    }
+                )
+            )
+            put("turnComplete", true)
+        }
+        send(JSONObject().put("clientContent", clientContent).toString())
+    }
+
+    /** AI 의 함수 호출(take_photo 등)에 결과를 돌려준다. */
+    fun sendToolResponse(id: String, name: String, response: JSONObject) {
+        val functionResponse = JSONObject().apply {
+            put("id", id)
+            put("name", name)
+            put("response", response)
+        }
+        val payload = JSONObject().put(
+            "toolResponse",
+            JSONObject().put("functionResponses", JSONArray().put(functionResponse))
+        )
+        send(payload.toString())
     }
 
     private fun send(json: String) {
@@ -331,6 +445,20 @@ class GeminiLiveClient(private val listener: Listener) {
             val textMessage = error.optString("message").ifBlank { error.toString() }
             listener.onError("Gemini 오류: $textMessage")
             return
+        }
+
+        // 서버 함수 호출: {"toolCall":{"functionCalls":[{"id":..,"name":..,"args":{..}}]}}
+        val toolCalls = message.optJSONObject("toolCall")?.optJSONArray("functionCalls")
+            ?: message.optJSONArray("toolCall")
+        toolCalls?.let { calls ->
+            for (i in 0 until calls.length()) {
+                val call = calls.optJSONObject(i) ?: continue
+                val id = call.optString("id")
+                val name = call.optString("name")
+                if (name.isBlank()) continue
+                val args = call.optJSONObject("args")?.toString() ?: "{}"
+                listener.onToolCall(id, name, args)
+            }
         }
 
         message.optJSONObject("goAway")?.let { goAway ->

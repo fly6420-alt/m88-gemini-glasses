@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -23,6 +24,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -30,15 +32,18 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -58,21 +63,27 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import com.m88.gemini.AssistantMode
+import com.m88.gemini.CaptureOutcome
 import com.m88.gemini.LogEntry
 import com.m88.gemini.MainViewModel
 import com.m88.gemini.SessionState
 import com.m88.gemini.UiState
-import com.m88.gemini.AssistantMode
 import com.m88.gemini.ble.BleDeviceItem
 import com.m88.gemini.ble.BlePermissions
 import com.m88.gemini.ble.BleState
 import com.m88.gemini.media.PhotoPermissions
+import com.m88.gemini.settings.AnswerLength
+import com.m88.gemini.settings.EngineMode
+import com.m88.gemini.settings.LiveVoices
+import com.m88.gemini.settings.ModelCatalog
 import java.io.File
 
 private const val API_KEY_URL = "https://aistudio.google.com/apikey"
@@ -85,9 +96,12 @@ fun MainScreen(viewModel: MainViewModel) {
     val view = LocalView.current
 
     var showSettings by rememberSaveable { mutableStateOf(false) }
+    var showAiSettings by rememberSaveable { mutableStateOf(false) }
+    var showVoiceSettings by rememberSaveable { mutableStateOf(false) }
     var keyVisible by rememberSaveable { mutableStateOf(false) }
     var showBleDiagnostics by rememberSaveable { mutableStateOf(false) }
     var pendingCaptureUri by remember { mutableStateOf<Uri?>(null) }
+    var typedQuestion by rememberSaveable { mutableStateOf("") }
 
     val micLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -191,6 +205,21 @@ fun MainScreen(viewModel: MainViewModel) {
         }
     }
 
+    fun oneTouchCapture() {
+        when (viewModel.captureOneTouch()) {
+            CaptureOutcome.NEEDS_CAMERA -> launchCamera()
+            CaptureOutcome.GLASSES -> Toast
+                .makeText(context, "안경으로 찍는 중입니다…", Toast.LENGTH_SHORT)
+                .show()
+
+            CaptureOutcome.LATEST_GALLERY -> Toast
+                .makeText(context, "최근 사진을 분석합니다…", Toast.LENGTH_SHORT)
+                .show()
+
+            CaptureOutcome.NOT_READY -> Unit
+        }
+    }
+
     LaunchedEffect(Unit) { viewModel.refreshPhotoPermission() }
 
     LaunchedEffect(state.session) {
@@ -233,9 +262,220 @@ fun MainScreen(viewModel: MainViewModel) {
                 current = state.mode,
                 onSelect = { mode -> viewModel.setMode(mode) }
             )
-            Spacer(Modifier.height(12.dp))
 
-            // ---------------------------------------------------------- 설정
+            if (state.mode == AssistantMode.CUSTOM) {
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = state.customPrompt,
+                    onValueChange = viewModel::onCustomPromptChange,
+                    label = { Text("내 시스템 프롬프트") },
+                    placeholder = { Text("예) 너는 내 영어 회화 선생님이야. 짧게 질문하고 내 대답을 고쳐 줘.") },
+                    minLines = 3,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Text(
+                    text = "여기에 쓴 내용이 AI 의 역할 지시가 됩니다. 대화 중에 고치면 자동으로 다시 연결됩니다.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            Spacer(Modifier.height(10.dp))
+
+            // ---------------------------------------------------------- AI 설정 (모델·길이·VAD·백그라운드)
+            CollapsibleCard(
+                title = "🧠 AI 설정",
+                subtitle = "${ModelCatalog.labelOf(state.model)} · ${state.answerLength.label} 답변 · " +
+                    "${state.engine.label}",
+                expanded = showAiSettings,
+                onToggle = { showAiSettings = !showAiSettings }
+            ) {
+                Text("연결 방식", style = MaterialTheme.typography.labelMedium)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    EngineMode.values().forEach { mode ->
+                        SelectChip(
+                            text = mode.label,
+                            selected = state.engine == mode,
+                            modifier = Modifier.weight(1f)
+                        ) { viewModel.setEngineMode(mode) }
+                    }
+                }
+                Text(
+                    text = state.engine.hint,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                Spacer(Modifier.height(10.dp))
+                Text("실시간 음성 모델", style = MaterialTheme.typography.labelMedium)
+                ModelCatalog.LIVE.forEach { option ->
+                    OptionRow(
+                        label = option.label,
+                        value = option.id,
+                        selected = state.model == option.id
+                    ) { viewModel.onModelChange(option.id) }
+                }
+                Spacer(Modifier.height(4.dp))
+                OutlinedTextField(
+                    value = state.model,
+                    onValueChange = viewModel::onModelChange,
+                    label = { Text("실시간 모델 이름 (직접 입력)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Text(
+                    text = "이 키로 쓸 수 있는 실시간 모델 확인 →",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier
+                        .clickable { viewModel.findLiveModels() }
+                        .padding(top = 4.dp)
+                )
+
+                Spacer(Modifier.height(10.dp))
+                Text("일반(텍스트) 모델", style = MaterialTheme.typography.labelMedium)
+                ModelCatalog.REST.forEach { option ->
+                    OptionRow(
+                        label = option.label,
+                        value = option.id,
+                        selected = state.restModel == option.id
+                    ) { viewModel.onRestModelChange(option.id) }
+                }
+                Text(
+                    text = "사용 가능한 텍스트 모델 확인 →",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier
+                        .clickable { viewModel.findRestModels() }
+                        .padding(top = 4.dp)
+                )
+
+                Spacer(Modifier.height(10.dp))
+                Text("답변 길이", style = MaterialTheme.typography.labelMedium)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    AnswerLength.values().forEach { length ->
+                        SelectChip(
+                            text = "${length.emoji} ${length.label}",
+                            selected = state.answerLength == length,
+                            modifier = Modifier.weight(1f)
+                        ) { viewModel.setAnswerLength(length) }
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    text = "말끝 감지(무음) ${state.vadSilenceMs}ms",
+                    style = MaterialTheme.typography.labelMedium
+                )
+                Slider(
+                    value = state.vadSilenceMs.toFloat(),
+                    onValueChange = { viewModel.setVadSilence(it.toInt()) },
+                    valueRange = 300f..2000f,
+                    steps = 16
+                )
+                Text(
+                    text = "말을 멈추고 이만큼 조용하면 AI 가 답하기 시작합니다. 짧게 하면 빨리, 길게 하면 " +
+                        "천천히 말해도 끊기지 않습니다.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                Spacer(Modifier.height(8.dp))
+                ToggleRow(
+                    title = "화면이 꺼져도 계속 실행",
+                    subtitle = "알림을 띄우고 화면이 꺼진 상태에서도 대화를 이어 갑니다.",
+                    checked = state.backgroundMode,
+                    onCheckedChange = viewModel::setBackgroundMode
+                )
+                ToggleRow(
+                    title = "블루투스 자동 재연결",
+                    subtitle = "안경 연결이 끊어지면 스스로 다시 붙습니다.",
+                    checked = state.autoReconnect,
+                    onCheckedChange = viewModel::setAutoReconnect
+                )
+            }
+
+            Spacer(Modifier.height(10.dp))
+
+            // ---------------------------------------------------------- 음성 설정
+            CollapsibleCard(
+                title = "🎚 목소리 · 음량 · 속도",
+                subtitle = "${LiveVoices.labelOf(state.voiceName)} · 음량 ${(state.volume * 100).toInt()}% · " +
+                    "속도 ${String.format("%.2f", state.speechRate)} · 음높이 ${String.format("%.2f", state.pitch)}",
+                expanded = showVoiceSettings,
+                onToggle = { showVoiceSettings = !showVoiceSettings }
+            ) {
+                Text("AI 목소리 (Gemini Live)", style = MaterialTheme.typography.labelMedium)
+                LiveVoices.ALL.forEach { voice ->
+                    OptionRow(
+                        label = voice.label,
+                        value = voice.id,
+                        selected = state.voiceName == voice.id
+                    ) { viewModel.setVoiceName(voice.id) }
+                }
+
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = "음량 ${(state.volume * 100).toInt()}%",
+                    style = MaterialTheme.typography.labelMedium
+                )
+                Slider(
+                    value = state.volume,
+                    onValueChange = viewModel::setVolume,
+                    valueRange = 0f..1f
+                )
+                Text(
+                    text = "말하기 속도 ${String.format("%.2f", state.speechRate)}배 · 음성 합성(TTS)에 적용",
+                    style = MaterialTheme.typography.labelMedium
+                )
+                Slider(
+                    value = state.speechRate,
+                    onValueChange = viewModel::setSpeechRate,
+                    valueRange = 0.5f..1.6f
+                )
+                Text(
+                    text = "음높이 ${String.format("%.2f", state.pitch)}",
+                    style = MaterialTheme.typography.labelMedium
+                )
+                Slider(
+                    value = state.pitch,
+                    onValueChange = viewModel::setPitch,
+                    valueRange = 0.6f..1.5f
+                )
+                Text(
+                    text = "TTS 목소리: " + state.ttsVoice.ifBlank { "기기 기본" },
+                    style = MaterialTheme.typography.labelMedium
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { viewModel.setTtsVoice("") },
+                        modifier = Modifier.weight(1f)
+                    ) { Text("기본 목소리", fontSize = 12.sp) }
+                    OutlinedButton(
+                        onClick = { viewModel.refreshTtsVoices() },
+                        modifier = Modifier.weight(1f)
+                    ) { Text("목소리 목록", fontSize = 12.sp) }
+                }
+                if (state.ttsVoices.isNotEmpty()) {
+                    state.ttsVoices.take(8).forEach { name ->
+                        OptionRow(
+                            label = name,
+                            value = name,
+                            selected = state.ttsVoice == name
+                        ) { viewModel.setTtsVoice(name) }
+                    }
+                }
+                Text(
+                    text = "목소리·음량은 실시간 대화와 '다시 듣기'에 함께 쓰입니다. 속도·음높이는 기기 음성 " +
+                        "합성(TTS)에 적용됩니다.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            Spacer(Modifier.height(10.dp))
+
+            // ---------------------------------------------------------- Gemini API 키
             Surface(
                 shape = RoundedCornerShape(14.dp),
                 color = MaterialTheme.colorScheme.surface,
@@ -249,7 +489,7 @@ fun MainScreen(viewModel: MainViewModel) {
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "설정 · Gemini API 키",
+                            text = "🔑 Gemini API 키 · 안경 오디오",
                             style = MaterialTheme.typography.titleSmall,
                             modifier = Modifier.weight(1f)
                         )
@@ -292,29 +532,7 @@ fun MainScreen(viewModel: MainViewModel) {
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
 
-                        Spacer(Modifier.height(10.dp))
-                        OutlinedTextField(
-                            value = state.model,
-                            onValueChange = viewModel::onModelChange,
-                            label = { Text("모델 이름") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        Text(
-                            text = "기본값: gemini-2.5-flash-native-audio-preview-12-2025",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Text(
-                            text = "이 키로 쓸 수 있는 실시간 모델 확인 →",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier
-                                .clickable { viewModel.findLiveModels() }
-                                .padding(top = 4.dp)
-                        )
-
-                        Spacer(Modifier.height(6.dp))
+                        Spacer(Modifier.height(8.dp))
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
                                 Text(
@@ -339,12 +557,10 @@ fun MainScreen(viewModel: MainViewModel) {
             Spacer(Modifier.height(12.dp))
 
             // ---------------------------------------------------------- 시작/종료
-            val active = state.session == SessionState.LIVE ||
-                state.session == SessionState.CONNECTING
             Button(
-                onClick = { if (active) viewModel.stopSession() else requestStart() },
+                onClick = { if (state.active) viewModel.stopSession() else requestStart() },
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = if (active) {
+                    containerColor = if (state.active) {
                         MaterialTheme.colorScheme.error
                     } else {
                         MaterialTheme.colorScheme.primary
@@ -356,24 +572,99 @@ fun MainScreen(viewModel: MainViewModel) {
                     .height(62.dp)
             ) {
                 Text(
-                    text = if (active) "■  대화 종료" else "●  실시간 대화 시작",
+                    text = if (state.active) "■  대화 종료" else "●  실시간 대화 시작",
                     fontSize = 19.sp,
                     fontWeight = FontWeight.SemiBold
                 )
             }
 
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = { viewModel.stopSpeaking() },
+                    enabled = state.session == SessionState.LIVE,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(46.dp)
+                ) {
+                    Text("🔇 말 멈추기", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                }
+                OutlinedButton(
+                    onClick = { viewModel.replayLastAnswer() },
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(46.dp)
+                ) {
+                    Text("🔊 다시 듣기", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+
             Spacer(Modifier.height(10.dp))
 
-            // ---------------------------------------------------------- 말 멈추기
-            OutlinedButton(
-                onClick = { viewModel.stopSpeaking() },
-                enabled = state.session == SessionState.LIVE,
+            // ---------------------------------------------------------- 원터치 촬영
+            Surface(
                 shape = RoundedCornerShape(14.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(48.dp)
+                color = MaterialTheme.colorScheme.surface,
+                modifier = Modifier.fillMaxWidth()
             ) {
-                Text("🔇 말 멈추기", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
+                    Text(
+                        text = "📸 원터치 촬영 · 분석",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "한 번 누르면 안경 카메라 → 최근 사진 → 휴대폰 카메라 순서로 찍어 바로 물어봅니다. " +
+                            "안경 버튼을 두 번 눌러도 같은 동작입니다.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Button(
+                        onClick = { oneTouchCapture() },
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(54.dp)
+                    ) {
+                        Text("📸 원터치로 찍고 물어보기", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = { viewModel.analyzeLatestPhoto() },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(44.dp)
+                        ) {
+                            Text("🖼 최신 사진", fontSize = 12.sp)
+                        }
+                        OutlinedButton(
+                            onClick = { launchCamera() },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(44.dp)
+                        ) {
+                            Text("📷 카메라", fontSize = 12.sp)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                if (viewModel.state.session != SessionState.LIVE) {
+                                    viewModel.notifySessionRequired()
+                                } else {
+                                    galleryLauncher.launch("image/*")
+                                }
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(44.dp)
+                        ) {
+                            Text("🗂 갤러리", fontSize = 12.sp)
+                        }
+                    }
+                }
             }
 
             Spacer(Modifier.height(10.dp))
@@ -418,29 +709,50 @@ fun MainScreen(viewModel: MainViewModel) {
 
             Spacer(Modifier.height(10.dp))
 
-            // ---------------------------------------------------------- 휴대폰 카메라 / 갤러리
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(
-                    onClick = { launchCamera() },
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(46.dp)
-                ) {
-                    Text("📷 지금 화면 물어보기", fontSize = 13.sp)
-                }
-                OutlinedButton(
-                    onClick = {
-                        if (viewModel.state.session != SessionState.LIVE) {
-                            viewModel.notifySessionRequired()
-                        } else {
-                            galleryLauncher.launch("image/*")
+            // ---------------------------------------------------------- 글로 물어보기
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surface,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                    Text(
+                        text = "⌨️ 글로 물어보기",
+                        style = MaterialTheme.typography.titleSmall
+                    )
+                    Text(
+                        text = "말하기 어려울 때 여기에 쓰면 됩니다. 시끄러운 곳이나 음성 인식이 막힐 때 편합니다.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(
+                            value = typedQuestion,
+                            onValueChange = { typedQuestion = it },
+                            placeholder = { Text("예) 이 메뉴판에서 제일 싼 것 알려줘") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                            keyboardActions = KeyboardActions(
+                                onSend = {
+                                    viewModel.askText(typedQuestion)
+                                    typedQuestion = ""
+                                }
+                            ),
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Button(
+                            onClick = {
+                                viewModel.askText(typedQuestion)
+                                typedQuestion = ""
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.height(48.dp)
+                        ) {
+                            Text("보내기", fontSize = 13.sp)
                         }
-                    },
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(46.dp)
-                ) {
-                    Text("🖼 갤러리 사진", fontSize = 13.sp)
+                    }
                 }
             }
 
@@ -457,8 +769,9 @@ fun MainScreen(viewModel: MainViewModel) {
             LogPanel(
                 log = state.log,
                 onClear = viewModel::clearLog,
+                onReplay = { entry -> viewModel.replayEntry(entry) },
                 modifier = Modifier
-                    .height(280.dp)
+                    .height(320.dp)
                     .fillMaxWidth()
             )
             Spacer(Modifier.height(8.dp))
@@ -509,6 +822,148 @@ fun MainScreen(viewModel: MainViewModel) {
                 }
             }
         )
+    }
+}
+
+// ------------------------------------------------------------------ 공통 조각
+
+@Composable
+private fun CollapsibleCard(
+    title: String,
+    subtitle: String,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    content: @Composable () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surface,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onToggle() },
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(text = title, style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Text(
+                    text = if (expanded) "접기" else "열기",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+            if (expanded) {
+                Spacer(Modifier.height(8.dp))
+                content()
+            }
+        }
+    }
+}
+
+@Composable
+private fun SelectChip(
+    text: String,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = if (selected) {
+            MaterialTheme.colorScheme.primary
+        } else {
+            MaterialTheme.colorScheme.surfaceVariant
+        },
+        modifier = modifier.clickable { onClick() }
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(
+                text = text,
+                style = MaterialTheme.typography.labelMedium,
+                color = if (selected) {
+                    MaterialTheme.colorScheme.onPrimary
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                }
+            )
+        }
+    }
+}
+
+@Composable
+private fun OptionRow(
+    label: String,
+    value: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onClick() }
+            .padding(vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .size(14.dp)
+                .background(
+                    if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                    CircleShape
+                )
+        )
+        Spacer(Modifier.size(8.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.bodySmall,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+            )
+            if (value.isNotBlank() && value != label) {
+                Text(
+                    text = value,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.padding(vertical = 4.dp)
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(text = title, style = MaterialTheme.typography.bodyMedium)
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
 }
 
@@ -567,8 +1022,29 @@ private fun StatusCard(state: UiState) {
             Spacer(Modifier.height(6.dp))
             StatusLine(
                 label = "오디오",
-                value = state.routeLabel,
+                value = when {
+                    state.usingTts -> "음성 합성 출력 중"
+                    state.foregroundService -> "${state.routeLabel} · 백그라운드 실행"
+                    else -> state.routeLabel
+                },
                 dotColor = MaterialTheme.colorScheme.primary
+            )
+            Spacer(Modifier.height(6.dp))
+            StatusLine(
+                label = "마이크",
+                value = when {
+                    state.session != SessionState.LIVE -> "꺼짐"
+                    state.engine == EngineMode.REST -> if (state.listening) "듣는 중" else "대기"
+                    state.micMuted -> "음소거"
+                    state.vadSpeaking -> "말하는 중…"
+                    state.thinking -> "생각하는 중…"
+                    else -> "듣고 있음"
+                },
+                dotColor = when {
+                    state.vadSpeaking -> Color(0xFF1E88E5)
+                    state.session == SessionState.LIVE && !state.micMuted -> Color(0xFF2E7D32)
+                    else -> Color(0xFF9E9E9E)
+                }
             )
         }
     }
@@ -596,8 +1072,19 @@ private fun StatusLine(label: String, value: String, dotColor: Color) {
 @Composable
 private fun ModePicker(current: AssistantMode, onSelect: (AssistantMode) -> Unit) {
     Column {
+        val modes = AssistantMode.values()
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            AssistantMode.values().forEach { mode ->
+            modes.take(2).forEach { mode ->
+                ModeChip(
+                    mode = mode,
+                    selected = mode == current,
+                    modifier = Modifier.weight(1f)
+                ) { onSelect(mode) }
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            modes.drop(2).forEach { mode ->
                 ModeChip(
                     mode = mode,
                     selected = mode == current,
@@ -943,7 +1430,12 @@ private fun BleDeviceRow(device: BleDeviceItem, isCurrent: Boolean, onClick: () 
 }
 
 @Composable
-private fun LogPanel(log: List<LogEntry>, onClear: () -> Unit, modifier: Modifier = Modifier) {
+private fun LogPanel(
+    log: List<LogEntry>,
+    onClear: () -> Unit,
+    onReplay: (LogEntry) -> Unit,
+    modifier: Modifier = Modifier
+) {
     val listState = rememberLazyListState()
 
     LaunchedEffect(log.size, log.lastOrNull()?.text) {
@@ -973,7 +1465,8 @@ private fun LogPanel(log: List<LogEntry>, onClear: () -> Unit, modifier: Modifie
             HorizontalDivider()
             if (log.isEmpty()) {
                 Text(
-                    text = "대화를 시작하면 말한 내용과 제미나이의 답이 여기에 나타납니다.",
+                    text = "대화를 시작하면 말한 내용과 제미나이의 답이 시간과 함께 여기에 남습니다. " +
+                        "AI 답변은 '다시 듣기'로 다시 들을 수 있습니다.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(vertical = 12.dp)
@@ -987,7 +1480,7 @@ private fun LogPanel(log: List<LogEntry>, onClear: () -> Unit, modifier: Modifie
                     verticalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
                     items(items = log, key = { it.id }) { entry ->
-                        LogRow(entry)
+                        LogRow(entry = entry, onReplay = { onReplay(entry) })
                     }
                 }
             }
@@ -996,7 +1489,7 @@ private fun LogPanel(log: List<LogEntry>, onClear: () -> Unit, modifier: Modifie
 }
 
 @Composable
-private fun LogRow(entry: LogEntry) {
+private fun LogRow(entry: LogEntry, onReplay: () -> Unit) {
     val isUser = entry.tag == "나"
     val isModel = entry.tag == "제미나이"
     val isError = entry.tag == "오류"
@@ -1014,11 +1507,21 @@ private fun LogRow(entry: LogEntry) {
             .padding(vertical = 2.dp),
         horizontalAlignment = if (isUser) Alignment.End else Alignment.Start
     ) {
-        Text(
-            text = entry.tag,
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = entry.tag,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            if (entry.time.isNotBlank()) {
+                Spacer(Modifier.size(4.dp))
+                Text(
+                    text = entry.time,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
         if (bubbleColor == Color.Transparent) {
             Text(
                 text = entry.text,
@@ -1037,6 +1540,17 @@ private fun LogRow(entry: LogEntry) {
                     style = MaterialTheme.typography.bodyMedium,
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
                 )
+            }
+            if (isModel && entry.replayable && !entry.partial) {
+                TextButton(
+                    onClick = onReplay,
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                        horizontal = 4.dp,
+                        vertical = 0.dp
+                    )
+                ) {
+                    Text("🔊 다시 듣기", style = MaterialTheme.typography.labelSmall)
+                }
             }
         }
     }

@@ -74,6 +74,9 @@ class GlassesBleClient(
         private const val TAG = "GlassesBleClient"
         private const val CCCD_UUID = "00002902-0000-1000-8000-00805f9b34fb"
 
+        /** 자동 재연결 최대 횟수 */
+        private const val MAX_RECONNECT = 6
+
         /** 이름에 이 조각이 들어 있으면 "안경일 가능성 높음" 으로 표시한다. */
         private val GLASSES_HINTS = listOf(
             "m88", "m02", "a02", "m01", "g6", "glass", "glasses", "eyewear", "smart", "wheat"
@@ -115,6 +118,19 @@ class GlassesBleClient(
 
     private var awaitingThumbnail = false
     private var photoJob: Job? = null
+
+    // ---- 자동 재연결
+    private var lastAddress: String? = null
+    private var lastName: String = ""
+
+    @Volatile
+    private var autoReconnect = true
+
+    @Volatile
+    private var manualDisconnect = false
+
+    private var reconnectAttempts = 0
+    private var reconnectJob: Job? = null
 
     var diagnosticsText: String = ""
         private set
@@ -230,14 +246,29 @@ class GlassesBleClient(
     // ------------------------------------------------------------ 연결
 
     fun connect(address: String, name: String) {
+        manualDisconnect = false
+        reconnectAttempts = 0
+        cancelReconnect()
+        connectInternal(address, name)
+    }
+
+    /** 자동 재연결 켜기/끄기 (설정 화면) */
+    fun setAutoReconnect(enabled: Boolean) {
+        autoReconnect = enabled
+        if (!enabled) cancelReconnect()
+    }
+
+    private fun connectInternal(address: String, name: String) {
         val localAdapter = adapter
         if (localAdapter == null || localAdapter.isEnabled != true) {
             listener.onLog("안내", "블루투스가 꺼져 있습니다.")
             return
         }
         stopScan()
-        disconnect(notify = false)
+        closeGatt(notify = false)
 
+        lastAddress = address
+        lastName = name
         connectedName = name
         advertisedUuids = foundDevices[address]?.advertisedUuids.orEmpty()
         firmwareText = ""
@@ -262,6 +293,13 @@ class GlassesBleClient(
     }
 
     fun disconnect(notify: Boolean = true) {
+        manualDisconnect = true
+        reconnectAttempts = 0
+        cancelReconnect()
+        closeGatt(notify)
+    }
+
+    private fun closeGatt(notify: Boolean) {
         photoJob?.cancel()
         photoJob = null
         awaitingThumbnail = false
@@ -325,6 +363,11 @@ class GlassesBleClient(
                     notifyChar = null
                     servicesDiscovered = false
                     discoveryStarted = false
+
+                    // 저절로 끊긴 경우에는 스스로 다시 붙어 본다.
+                    if (autoReconnect && !manualDisconnect && lastAddress != null) {
+                        scheduleReconnect()
+                    }
                 }
             }
         }
@@ -384,6 +427,37 @@ class GlassesBleClient(
             if (status == BluetoothGatt.GATT_SUCCESS) readValueArrived(characteristic.uuid, value)
             readNextDeviceInfo(gatt)
         }
+    }
+
+    /** 끊어진 뒤 스스로 다시 붙어 본다. (2초 → 4초 → … 최대 20초 간격, 6회) */
+    private fun scheduleReconnect() {
+        val address = lastAddress ?: return
+        val name = lastName
+        if (reconnectAttempts >= MAX_RECONNECT) {
+            listener.onLog(
+                "안내",
+                "안경 자동 재연결을 $MAX_RECONNECT 회 시도했지만 실패했습니다. '주변 안경 찾기'로 다시 연결해 주세요."
+            )
+            return
+        }
+        reconnectAttempts++
+        val waitMs = minOf(2_000L * reconnectAttempts, 20_000L)
+        listener.onBleState(
+            BleState.CONNECTING,
+            "안경 재연결 시도 ${reconnectAttempts}/$MAX_RECONNECT · ${waitMs / 1000}초 뒤"
+        )
+        reconnectJob?.cancel()
+        reconnectJob = scope.launch {
+            delay(waitMs)
+            if (manualDisconnect || lastAddress == null) return@launch
+            listener.onLog("시스템", "안경에 다시 연결하는 중… (${reconnectAttempts}/$MAX_RECONNECT)")
+            connectInternal(address, name)
+        }
+    }
+
+    private fun cancelReconnect() {
+        reconnectJob?.cancel()
+        reconnectJob = null
     }
 
     private fun discoverServicesSoon(gatt: BluetoothGatt) {
@@ -454,6 +528,7 @@ class GlassesBleClient(
             )
             if (ok) {
                 listener.onBleState(BleState.CONNECTED, "$connectedName 연결됨")
+                reconnectAttempts = 0
                 // 알림 구독(CCCD 쓰기)이 끝난 뒤에 명령을 보낸다.
                 mainHandler.postDelayed({
                     sendCommand(GlassesProtocol.CMD_BATTERY, ByteArray(0))
@@ -736,8 +811,10 @@ class GlassesBleClient(
     }
 
     fun close() {
+        manualDisconnect = true
+        cancelReconnect()
         mainHandler.removeCallbacks(stopScanRunnable)
-        disconnect(notify = false)
+        closeGatt(notify = false)
     }
 }
 

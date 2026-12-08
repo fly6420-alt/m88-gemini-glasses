@@ -10,23 +10,41 @@ import android.util.Log
 /**
  * 마이크에서 16kHz / 16bit / 모노 PCM 을 읽어 [onChunk] 로 넘긴다.
  * 40ms(1,280바이트) 단위로 잘라 보낸다. (Gemini Live 권장: 20~100ms)
+ *
+ *  - [onVoiceActivity]: 말을 시작/멈춤을 알린다 (VAD)
+ *  - [onSpeechEnd]: 무음이 [silenceMs] 이상 이어져 말이 끝난 것으로 보일 때 한 번 알린다
+ *  - [setMuted]: 안경 버튼으로 마이크만 잠깐 끌 때 쓴다 (무음 PCM 을 보내 스트림은 유지)
  */
 class PcmRecorder(
     private val onChunk: (ByteArray) -> Unit,
-    private val onError: (String) -> Unit
+    private val onError: (String) -> Unit,
+    private val silenceMs: Long = 800L,
+    private val onVoiceActivity: ((speaking: Boolean, levelRatio: Float) -> Unit)? = null,
+    private val onSpeechEnd: (() -> Unit)? = null
 ) {
 
     companion object {
         const val SAMPLE_RATE = 16_000
         private const val CHUNK_BYTES = 1_280 // 40ms
+        private const val CHUNK_MS = 40L
         private const val TAG = "PcmRecorder"
     }
 
     private var audioRecord: AudioRecord? = null
     private var thread: Thread? = null
+    private val detector = VoiceActivityDetector(silenceMs = silenceMs)
 
     @Volatile
     private var running = false
+
+    @Volatile
+    private var muted = false
+
+    val isMuted: Boolean get() = muted
+
+    fun setMuted(value: Boolean) {
+        muted = value
+    }
 
     fun start(): Boolean {
         if (running) return true
@@ -67,6 +85,8 @@ class PcmRecorder(
 
         audioRecord = record
         running = true
+        muted = false
+        detector.reset()
         thread = Thread({ readLoop(record) }, "PcmRecorder").apply {
             priority = Thread.MAX_PRIORITY
             start()
@@ -106,6 +126,8 @@ class PcmRecorder(
     private fun readLoop(record: AudioRecord) {
         Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
         val buffer = ByteArray(CHUNK_BYTES)
+        val silence = ByteArray(CHUNK_BYTES)
+        var wasSpeaking = false
         while (running) {
             val read = try {
                 record.read(buffer, 0, buffer.size)
@@ -114,7 +136,19 @@ class PcmRecorder(
                 -1
             }
             if (read > 0) {
-                onChunk(if (read == buffer.size) buffer.copyOf() else buffer.copyOf(read))
+                val data = if (read == buffer.size) buffer.copyOf() else buffer.copyOf(read)
+                val ended = detector.feed(data, CHUNK_MS)
+                if (detector.speaking != wasSpeaking) {
+                    wasSpeaking = detector.speaking
+                    onVoiceActivity?.invoke(wasSpeaking, detector.levelRatio)
+                }
+                if (ended) onSpeechEnd?.invoke()
+                if (muted) {
+                    // 스트림은 살려 두되 소리만 보내지 않는다.
+                    onChunk(silence)
+                } else {
+                    onChunk(data)
+                }
             } else if (read < 0) {
                 if (running) onError("마이크 읽기 오류 (${read})")
                 break

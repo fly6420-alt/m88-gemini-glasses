@@ -170,4 +170,28 @@ class AudioRouteManager(private val context: Context) {
     }
 
     fun activeName(): String? = activeDeviceName
+
+    /**
+     * 지금 대화 오디오가 정말 블루투스(안경)로 가고 있는지.
+     * 블루투스가 끊겼다가 다시 붙으면 이 값이 false 가 되므로 자동 복구에 쓴다.
+     */
+    @Suppress("DEPRECATION")
+    fun isBluetoothRouteActive(): Boolean {
+        if (!hasBluetoothPermission()) return false
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val current = audioManager.communicationDevice ?: return false
+                isBluetoothAudio(current)
+            } else {
+                audioManager.isBluetoothScoOn
+            }
+        } catch (e: SecurityException) {
+            false
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    /** 설정이 '안경으로 듣기'인데 경로가 휴대폰으로 돌아갔을 때 다시 잡아 준다. */
+    fun reapplyVoiceRoute(): RouteInfo = startVoiceRoute(true)
 }
