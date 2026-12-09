@@ -94,6 +94,9 @@ class GlassesBleClient(
         fun onThumbnail(jpeg: ByteArray)
         fun onPhotoFailed(reason: String)
         fun onLog(tag: String, text: String)
+
+        /** M88Pro 가 Wi-Fi 상태(접속 IP)를 알려 왔을 때 */
+        fun onWifiState(state: Int, ip: String?) {}
     }
 
     companion object {
@@ -905,6 +908,18 @@ class GlassesBleClient(
 
     /** M88Pro 메인/RAW 채널(20바이트 프레임) 처리 */
     private fun handleM88Frame(label: String, value: ByteArray) {
+        // 사진 전송용 Wi-Fi 상태(`54 04`)는 버튼/배터리와 별도로 먼저 알린다.
+        val wifi = M88Wifi.parseWifiState(value)
+        if (wifi != null) {
+            listener.onWifiState(wifi.state, wifi.ip)
+            return
+        }
+        val fileCount = M88Wifi.parseFileCount(value)
+        if (fileCount != null) {
+            listener.onLog("안경", "안경에 남은 사진 ${fileCount}장")
+            return
+        }
+
         when (val event = M88Pro.parseEvent(value)) {
             is M88Pro.Event.Battery -> listener.onBattery(event.level, false)
 
@@ -1085,16 +1100,48 @@ class GlassesBleClient(
         }
     }
 
+    /**
+     * M88Pro 명령을 여러 개 순서대로 보낸다 (Wi-Fi SSID·비밀번호는 17바이트씩 여러 프레임).
+     * BLE 스택이 한 번에 하나만 처리하므로 프레임 사이에 [gapMs] 만큼 쉰다.
+     */
+    suspend fun sendM88Commands(
+        frames: List<Pair<ByteArray, String>>,
+        withResponse: Boolean = true,
+        gapMs: Long = 120L
+    ) {
+        val localGatt = gatt
+        val target = m88WriteChar
+        if (localGatt == null || target == null) {
+            listener.onLog("안내", "M88Pro 명령 채널(33f3)이 없어 보낼 수 없습니다.")
+            return
+        }
+        writeMutex.withLock {
+            for ((frame, label) in frames) {
+                val ok = writeChunkAuto(localGatt, target, frame, withResponse)
+                listener.onPacketLog("33f3→", M88Pro.hex(frame), "$label 보냄")
+                if (!ok) {
+                    listener.onLog("안내", "$label 전송 실패 — 안경 연결을 확인해 주세요.")
+                    return
+                }
+                if (gapMs > 0) delay(gapMs)
+            }
+        }
+    }
+
+    /** M88Pro 펌웨어인지 (사진 전송 명령을 쓸 수 있는지) */
+    fun isM88Pro(): Boolean = profile == GlassesProfile.M88PRO
+
     /** 쓰기 속성에 맞춰 WRITE_NO_RESPONSE / WRITE(with response) 를 골라 쓴다. */
     @Suppress("DEPRECATION")
     private fun writeChunkAuto(
         gatt: BluetoothGatt,
         characteristic: BluetoothGattCharacteristic,
-        chunk: ByteArray
+        chunk: ByteArray,
+        preferResponse: Boolean = false
     ): Boolean {
         val supportsNoResponse =
             characteristic.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE != 0
-        val writeType = if (supportsNoResponse) {
+        val writeType = if (supportsNoResponse && !preferResponse) {
             BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
         } else {
             BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT

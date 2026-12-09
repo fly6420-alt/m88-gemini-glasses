@@ -153,6 +153,33 @@ fun MainScreen(viewModel: MainViewModel) {
         }
     }
 
+    val wifiPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { result ->
+        viewModel.refreshWifiPermission()
+        if (result.values.all { it }) {
+            viewModel.importGlassesPhotos()
+        } else {
+            viewModel.onWifiPermissionDenied()
+        }
+    }
+
+    fun startPhotoImport() {
+        val needed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            arrayOf("android.permission.NEARBY_WIFI_DEVICES")
+        } else {
+            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+        val missing = needed.filter {
+            ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isEmpty()) {
+            viewModel.importGlassesPhotos()
+        } else {
+            wifiPermissionLauncher.launch(missing.toTypedArray())
+        }
+    }
+
     fun startBleScanWithPermission() {
         if (BlePermissions.hasAll(context)) {
             viewModel.startBleScan()
@@ -281,7 +308,8 @@ fun MainScreen(viewModel: MainViewModel) {
                 state = state,
                 onTryConnectAudio = { viewModel.tryConnectGlassesAudio() },
                 onOpenBluetoothSettings = { viewModel.openBluetoothSettings() },
-                onToggleWakeWord = { viewModel.setWakeWordEnabled(it) }
+                onToggleWakeWord = { viewModel.setWakeWordEnabled(it) },
+                onRestartWake = { viewModel.restartWakeListening() }
             )
             Spacer(Modifier.height(12.dp))
 
@@ -782,6 +810,15 @@ fun MainScreen(viewModel: MainViewModel) {
 
             Spacer(Modifier.height(10.dp))
 
+            // ---------------------------------------------------------- 안경에 저장된 사진을 Wi-Fi 로 가져오기
+            PhotoImportCard(
+                state = state,
+                onImport = { startPhotoImport() },
+                onToggleAuto = { viewModel.setAutoImportPhotos(it) }
+            )
+
+            Spacer(Modifier.height(10.dp))
+
             VoiceTriggerCard(
                 state = state,
                 onToggle = { enabled -> viewModel.onVoiceTriggerChange(enabled) }
@@ -1093,7 +1130,8 @@ private fun StatusCard(
     state: UiState,
     onTryConnectAudio: () -> Unit,
     onOpenBluetoothSettings: () -> Unit,
-    onToggleWakeWord: (Boolean) -> Unit
+    onToggleWakeWord: (Boolean) -> Unit,
+    onRestartWake: () -> Unit
 ) {
     // 오디오(HFP/A2DP)와 BLE 를 따로 보여 준다. BLE 만 붙어 있어도 "연결 안 됨" 으로 보이지 않게.
     val audioReady = state.glassesConnected
@@ -1220,18 +1258,108 @@ private fun StatusCard(
                         style = MaterialTheme.typography.labelMedium
                     )
                     Text(
-                        text = if (state.session == SessionState.IDLE) {
-                            "\"자비스\" 라고 말하면 대화를 시작합니다 · 삼성 폰은 띠링 소리가 날 수 있어요"
-                        } else {
-                            "대화 중에는 호출어를 듣지 않습니다"
+                        text = when {
+                            state.session != SessionState.IDLE -> "대화 중에는 호출어를 듣지 않습니다"
+                            else -> "상태: ${state.wakeStatusText}"
                         },
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    if (state.wakeErrorText.isNotBlank() && state.session == SessionState.IDLE) {
+                        Text(
+                            text = "마지막 오류: ${state.wakeErrorText}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
                 }
                 Switch(
                     checked = state.wakeWordEnabled,
                     onCheckedChange = onToggleWakeWord
+                )
+            }
+            if (state.wakeWordEnabled && state.session == SessionState.IDLE) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    TextButton(onClick = onRestartWake) {
+                        Text("🎙️ 호출어 다시 켜기", fontSize = 12.sp)
+                    }
+                    if (state.wakeListening) {
+                        Text(
+                            "듣고 있습니다",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFF2E7D32)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PhotoImportCard(
+    state: UiState,
+    onImport: () -> Unit,
+    onToggleAuto: (Boolean) -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surface,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
+            Text(
+                text = "📥 안경 사진 가져오기 (Wi-Fi)",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Bold
+            )
+            Text(
+                text = "안경 안에 저장된 사진을 안경 Wi-Fi 로 직접 받아 갤러리(DCIM/M88글래스)에 넣습니다. " +
+                    "안경 버튼으로 찍은 사진이 갤러리에 안 보일 때 이 버튼을 누르면 됩니다.",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(8.dp))
+            Button(
+                onClick = onImport,
+                enabled = !state.photoImporting,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    if (state.photoImporting) "가져오는 중…" else "📥 지금 안경 사진 가져오기",
+                    fontSize = 13.sp
+                )
+            }
+            if (state.photoImportStatus.isNotBlank()) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = state.photoImportStatus,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+            Spacer(Modifier.height(6.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "안경 버튼으로 찍으면 자동으로 가져오기",
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                    if (state.wifiPermissionText.isNotBlank()) {
+                        Text(
+                            state.wifiPermissionText +
+                                " — 설정 > 앱 > M88 제미나이 > 권한에서 허용해 주세요",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+                Switch(
+                    checked = state.autoImportPhotos,
+                    onCheckedChange = onToggleAuto
                 )
             }
         }

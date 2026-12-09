@@ -38,10 +38,21 @@
     <!-- Android 11 이하에서만 BLE 검색에 위치 권한이 필요하다 -->
     <uses-permission
         android:name="android.permission.ACCESS_FINE_LOCATION"
-        android:maxSdkVersion="30" />
+        android:maxSdkVersion="32" />
     <uses-permission
         android:name="android.permission.ACCESS_COARSE_LOCATION"
-        android:maxSdkVersion="30" />
+        android:maxSdkVersion="32" />
+
+    <!--
+        안경 사진 Wi-Fi 가져오기: 앱이 임시 핫스팟(LocalOnlyHotspot)을 열고
+        안경의 FTP 서버(192.168.x.x)에 접속하기 위한 권한
+    -->
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+    <uses-permission
+        android:name="android.permission.NEARBY_WIFI_DEVICES"
+        tools:targetApi="tiramisu" />
 
     <!-- 새 사진 자동 설명: 갤러리에 새로 추가된 사진을 읽기 위한 권한 -->
     <uses-permission
@@ -62,6 +73,9 @@
         android:required="false" />
     <uses-feature
         android:name="android.hardware.camera"
+        android:required="false" />
+    <uses-feature
+        android:name="android.hardware.wifi"
         android:required="false" />
 
     <!-- 안드로이드 11+ 패키지 공개: 음성 인식 서비스·카메라 앱을 찾을 수 있게 한다 -->

@@ -6,6 +6,7 @@ import android.content.Context
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -21,8 +22,11 @@ import com.m88.gemini.ble.BlePermissions
 import com.m88.gemini.ble.BleState
 import com.m88.gemini.ble.GlassesBleClient
 import com.m88.gemini.ble.GlassesProfile
+import com.m88.gemini.ble.M88Wifi
 import com.m88.gemini.gemini.GeminiLiveClient
 import com.m88.gemini.gemini.GeminiRestClient
+import com.m88.gemini.media.GlassesFtp
+import com.m88.gemini.media.GlassesGallery
 import com.m88.gemini.media.PhotoPermissions
 import com.m88.gemini.media.PhotoWatcher
 import com.m88.gemini.service.AssistantService
@@ -35,10 +39,13 @@ import com.m88.gemini.speech.SpeechInput
 import com.m88.gemini.util.ConversationStore
 import com.m88.gemini.util.ImageUtils
 import com.m88.gemini.util.MediaStoreUtils
+import com.m88.gemini.wifi.LocalHotspot
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -99,6 +106,20 @@ data class UiState(
     val session: SessionState = SessionState.IDLE,
     val log: List<LogEntry> = emptyList(),
     val autoPhoto: Boolean = true,
+    /** 안경 버튼으로 찍은 사진을 Wi-Fi 로 안경에서 직접 가져올지 */
+    val autoImportPhotos: Boolean = true,
+    /** 안경 사진을 가져오는 중인지 */
+    val photoImporting: Boolean = false,
+    /** 사진 가져오기 진행 상황 (화면 표시용) */
+    val photoImportStatus: String = "",
+    /** 호출어 대기 상태 (화면 표시용) */
+    val wakeStatusText: String = "호출어 대기 준비 중",
+    /** 마지막 호출어 인식 오류 (화면 표시용) */
+    val wakeErrorText: String = "",
+    /** 호출어 인식기가 실제로 듣고 있는지 */
+    val wakeListening: Boolean = false,
+    /** Wi-Fi(핫스팟) 권한 안내 */
+    val wifiPermissionText: String = "",
     /** 대기 중에 "제미나이"·"피클" 호출어를 듣고 대화를 시작할지 */
     val wakeWordEnabled: Boolean = true,
     val photoPermissionText: String = "사진 접근 권한 없음",
@@ -136,6 +157,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         private const val KEY_BLUETOOTH = "use_bluetooth"
         private const val KEY_GLASSES_MIC = "glasses_mic"
         private const val KEY_AUTO_PHOTO = "auto_photo"
+        private const val KEY_AUTO_IMPORT = "auto_import_photos"
+        private const val KEY_IMPORTED_FILES = "imported_glasses_files"
         private const val KEY_WAKE_WORD = "wake_word"
         private const val KEY_MODE = "assistant_mode"
         private const val KEY_VOICE_TRIGGER = "voice_trigger"
@@ -216,6 +239,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 호출어 인식 오류를 대화 기록에 되풀이해 쓰지 않기 위한 플래그 */
     private var wakeErrorLogged = false
+
+    /** 호출어 감시 루프에서 마지막으로 상태를 기록한 시각 */
+    private var lastWakeNoteAt = 0L
+
+    /** 안경 사진 가져오기: Wi-Fi 접속 IP 를 기다리는 곳 */
+    private var wifiIpWaiter: CompletableDeferred<String?>? = null
+
+    /** 휴대폰 임시 핫스팟 */
+    private val hotspot = LocalHotspot(app)
 
     private var player: PcmPlayer? = null
     private var recorder: PcmRecorder? = null
@@ -320,6 +352,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             autoReconnect = prefs.getBoolean(KEY_AUTO_RECONNECT, true),
             customPrompt = prefs.getString(KEY_CUSTOM_PROMPT, "").orEmpty(),
             autoPhoto = prefs.getBoolean(KEY_AUTO_PHOTO, true),
+            autoImportPhotos = prefs.getBoolean(KEY_AUTO_IMPORT, true),
             wakeWordEnabled = prefs.getBoolean(KEY_WAKE_WORD, true),
             voiceTrigger = prefs.getBoolean(KEY_VOICE_TRIGGER, false),
             mode = runCatching {
@@ -373,6 +406,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             while (true) {
                 refreshRoute()
                 keepAudioRouteAlive()
+                keepWakeListening()
                 pushStatus()
                 delay(3_000)
             }
@@ -758,6 +792,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             override fun onGlassesButton(label: String, hex: String) {
                 mainHandler.post {
                     appendLog("안경", "🕶️ 안경 버튼/촬영 신호를 받았습니다: $label ($hex)")
+                    val isShutter = label.contains("촬영") || label.contains("셔터")
+                    if (isShutter && state.autoImportPhotos && bleClient.isM88Pro()) {
+                        // 안경이 사진을 저장했을 것이므로, 잠시 뒤 Wi-Fi 로 직접 가져온다.
+                        appendLog("시스템", "🕶️ 사진을 안경에서 직접 가져옵니다(3초 뒤 시작)…")
+                        mainHandler.postDelayed({ importGlassesPhotos(auto = true) }, 3_000L)
+                    }
                     if (state.autoPhoto) {
                         if (photoWatcher == null) startPhotoWatcher()
                         photoWatcher?.expectPhotoSoon(30_000L)
@@ -773,6 +813,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         appendLog("안내", "'사진 자동 설명'이 꺼져 있습니다. 켜 두면 안경 사진을 바로 설명합니다.")
                     }
                 }
+            }
+
+            override fun onWifiState(wifiState: Int, ip: String?) {
+                mainHandler.post { onWifiReported(wifiState, ip) }
             }
 
             override fun onBattery(level: Int, charging: Boolean) {
@@ -1122,10 +1166,27 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (!hasRecordPermission()) return
         if (wakeListening) return
         val input = wakeInput ?: SpeechInput(getApplication()).also { wakeInput = it }
-        if (!input.isAvailable()) return
+        if (!input.isAvailable()) {
+            state = state.copy(
+                wakeStatusText = "음성 인식 서비스 없음",
+                wakeErrorText = input.availabilityText()
+            )
+            if (!wakeErrorLogged) {
+                wakeErrorLogged = true
+                appendLog(
+                    "안내",
+                    "이 휴대폰에서 음성 인식 서비스를 찾지 못했습니다. Google 앱 > 설정 > 음성 > \"Hey Google\" 및 Voice Match, 또는 설정 > 일반 > 언어 및 입력 > 음성 인식을 확인해 주세요."
+                )
+            }
+            return
+        }
         wakeListening = true
         wakeErrorLogged = false
         input.start(object : SpeechInput.Listener {
+            override fun onReady() {
+                state = state.copy(wakeListening = true, wakeStatusText = "듣는 중 · \"자비스\"") 
+            }
+
             override fun onPartial(text: String) {
                 onWakeHeard(text)
             }
@@ -1135,6 +1196,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
 
             override fun onError(message: String) {
+                state = state.copy(wakeErrorText = message)
                 // 되풀이되는 네트워크 오류로 기록을 채우지 않는다.
                 if (!wakeErrorLogged) {
                     wakeErrorLogged = true
@@ -1142,6 +1204,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
         }, continuousMode = true)
+        state = state.copy(wakeListening = true, wakeStatusText = "듣는 중 · \"자비스\"")
         appendLog(
             "시스템",
             "🎙️ 호출어 대기 중입니다. \"자비스\" 라고 말하면 대화를 시작합니다."
@@ -1152,6 +1215,67 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (!wakeListening) return
         wakeListening = false
         runCatching { wakeInput?.stop() }
+        state = state.copy(wakeListening = false, wakeStatusText = "호출어 대기 꺼짐")
+    }
+
+    /**
+     * 3초마다 도는 감시 루프에서 호출어 대기가 살아 있는지 확인하고, 죽어 있으면 되살린다.
+     * (권한을 나중에 허용했거나, 인식기가 조용히 멈춘 경우를 스스로 복구한다)
+     */
+    private fun keepWakeListening() {
+        updateWakeStatus()
+        if (!state.wakeWordEnabled) return
+        if (state.session != SessionState.IDLE) return
+        if (!hasRecordPermission()) return
+
+        if (!wakeListening) {
+            startWakeListening()
+            return
+        }
+        val input = wakeInput ?: return
+        val silentFor = SystemClock.elapsedRealtime() - input.lastHeardAt
+        if (!input.isListening && silentFor > 12_000L) {
+            // 한동안 인식기가 살아나지 않았다 — 새로 만든다.
+            if (SystemClock.elapsedRealtime() - lastWakeNoteAt > 30_000L) {
+                lastWakeNoteAt = SystemClock.elapsedRealtime()
+                appendLog("안내", "호출어 인식이 멈춰 있어 자동으로 다시 켰습니다.")
+            }
+            wakeListening = false
+            runCatching { input.stop() }
+            mainHandler.postDelayed({
+                if (state.session == SessionState.IDLE && state.wakeWordEnabled) startWakeListening()
+            }, 500L)
+        }
+    }
+
+    private fun updateWakeStatus() {
+        val input = wakeInput
+        val text = when {
+            !state.wakeWordEnabled -> "호출어 대기 꺼짐"
+            state.session != SessionState.IDLE -> "대화 중 · 호출어는 쉼"
+            !hasRecordPermission() -> "마이크 권한 필요"
+            input == null -> "준비 중…"
+            input.isListening -> "듣는 중 · \"자비스\""
+            wakeListening -> "다시 듣는 중… (${input.restartCount}회 재시작)"
+            else -> "대기 멈춤 · 곧 다시 켭니다"
+        }
+        val error = input?.lastError.orEmpty()
+        if (text != state.wakeStatusText || error != state.wakeErrorText) {
+            state = state.copy(wakeStatusText = text, wakeErrorText = error)
+        }
+    }
+
+    /** 화면의 '호출어 다시 켜기' 버튼 */
+    fun restartWakeListening() {
+        stopWakeListening()
+        wakeErrorLogged = false
+        mainHandler.postDelayed({
+            if (state.session == SessionState.IDLE) {
+                startWakeListening()
+            } else {
+                appendLog("안내", "지금은 대화 중이라 호출어를 켜지 않습니다. 대화를 끝내면 자동으로 다시 켜집니다.")
+            }
+        }, 300L)
     }
 
     /** 호출어가 들렸는지 확인하고, 들렸으면 대화를 시작한다. */
@@ -1190,6 +1314,256 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 "호출어 대기를 껐습니다. 대화는 '실시간 대화 시작' 버튼이나 안경 버튼으로 시작합니다."
             )
         }
+    }
+
+    // ---------------------------------------------------------------- 안경 사진 Wi-Fi 가져오기
+
+    /**
+     * M88Pro 안경에 저장된 사진을 Wi-Fi(FTP)로 직접 가져온다.
+     *
+     * 공식 앱과 같은 순서로 진행한다.
+     *  1. 휴대폰에 임시 핫스팟(LocalOnlyHotspot)을 연다 — 안경은 2.4GHz 만 된다.
+     *  2. BLE(`33f3`)로 핫스팟 SSID·비밀번호를 보낸다 (`54 01`/`54 02`).
+     *  3. `54 13 01` 로 안경 Wi-Fi 를 켠다.
+     *  4. 안경이 `54 04` 로 자기 IP 를 알려 주면 FTP(21, bk7258/123456)로 목록을 받는다.
+     *  5. 새 사진을 내려받아 갤러리(DCIM/M88글래스)에 저장한다.
+     *  6. `54 07`(다운로드 완료)과 `54 13 00`(Wi-Fi 끄기)으로 마무리하고 핫스팟을 닫는다.
+     */
+    fun importGlassesPhotos(auto: Boolean = false) {
+        if (state.photoImporting) {
+            appendLog("안내", "이미 안경 사진을 가져오는 중입니다.")
+            return
+        }
+        if (state.bleState != BleState.CONNECTED) {
+            appendLog("안내", "안경 BLE 에 먼저 연결한 뒤 사진을 가져올 수 있습니다.")
+            return
+        }
+        if (!bleClient.isM88Pro()) {
+            appendLog(
+                "안내",
+                "이 안경은 Wi-Fi 사진 전송(M88Pro) 방식이 아니어서 직접 가져오기를 할 수 없습니다. " +
+                    "사진이 갤러리에 들어오면 자동 설명이 처리합니다."
+            )
+            return
+        }
+        refreshWifiPermission()
+        val missing = hotspot.missingPermissions()
+        if (missing.isNotEmpty()) {
+            appendLog(
+                "안내",
+                if (missing.contains("android.permission.NEARBY_WIFI_DEVICES")) {
+                    "사진을 가져오려면 '근처 Wi-Fi 기기' 권한이 필요합니다. 화면의 안내를 눌러 허용해 주세요."
+                } else {
+                    "사진을 가져오려면 위치 권한이 필요합니다(안드로이드 12 이하 핫스팟). 설정 > 앱 > M88 제미나이 > 권한에서 허용해 주세요."
+                }
+            )
+            return
+        }
+        if (!hotspot.isSupported()) {
+            appendLog("안내", "이 휴대폰에서는 앱이 임시 핫스팟을 열 수 없습니다.")
+            return
+        }
+
+        state = state.copy(photoImporting = true, photoImportStatus = "안경 Wi-Fi 준비 중…")
+        if (!auto) appendLog("시스템", "📥 안경에 저장된 사진을 Wi-Fi 로 가져옵니다…")
+
+        viewModelScope.launch {
+            var resultText = ""
+            var success = false
+            try {
+                step("휴대폰 임시 핫스팟을 엽니다…")
+                val hotspotResult = withContext(Dispatchers.IO) { hotspot.start() }
+                val credentials = hotspotResult.getOrElse { error ->
+                    step("핫스팟을 열지 못했습니다: ${error.message}")
+                    appendLog("오류", "휴대폰 핫스팟을 열지 못했습니다: ${error.message}")
+                    return@launch
+                }
+                step("핫스팟 열림 (${credentials.ssid})")
+
+                step("안경에 Wi-Fi 정보를 보냅니다…")
+                bleClient.sendM88Commands(
+                    M88Wifi.credentialFrames(credentials.ssid, credentials.passphrase),
+                    withResponse = true,
+                    gapMs = 120L
+                )
+                bleClient.sendM88Commands(
+                    listOf(M88Wifi.buildWifiSwitch(true) to "안경 Wi-Fi 켜기"),
+                    withResponse = true
+                )
+
+                step("안경이 접속하기를 기다립니다…")
+                var ip = awaitWifiIp(25_000L)
+                if (ip == null) {
+                    step("아직 IP 보고가 없어 다시 시도합니다…")
+                    bleClient.sendM88Commands(
+                        listOf(M88Wifi.buildWifiSwitch(true) to "안경 Wi-Fi 다시 켜기"),
+                        withResponse = true
+                    )
+                    ip = awaitWifiIp(15_000L)
+                }
+                if (ip == null) {
+                    resultText = "안경이 핫스팟에 붙지 않았습니다. 안경 전원을 켜 둔 채 다시 시도해 주세요. " +
+                        "(휴대폰이 5GHz 핫스팟만 열면 안경이 못 붙습니다)"
+                    appendLog("안내", resultText)
+                    return@launch
+                }
+                step("안경 접속됨 (IP $ip)")
+
+                step("안경 사진 목록을 받는 중…")
+                val downloaded = withContext(Dispatchers.IO) { fetchNewPhotos(ip) }
+                if (downloaded.isEmpty()) {
+                    resultText = "안경에 새로 가져올 사진이 없습니다."
+                    appendLog("시스템", resultText)
+                    success = true
+                    return@launch
+                }
+
+                step("사진 ${downloaded.size}장을 갤러리에 저장했습니다.")
+                appendLog("시스템", "📥 안경 사진 ${downloaded.size}장을 갤러리(DCIM/M88글래스)에 저장했습니다.")
+                success = true
+                resultText = "사진 ${downloaded.size}장 저장 완료"
+
+                val newest = downloaded.firstOrNull()
+                if (newest != null) {
+                    if (state.session == SessionState.LIVE) {
+                        sendPhoto(newest, GLASSES_PHOTO_PROMPT)
+                    } else {
+                        lastPendingPhotoUri = newest
+                        lastPendingPhotoAt = System.currentTimeMillis()
+                        appendLog(
+                            "시스템",
+                            "대화를 시작하면 방금 가져온 사진을 바로 설명합니다."
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                resultText = "사진을 가져오지 못했습니다: ${e.message}"
+                appendLog("오류", resultText)
+            } finally {
+                runCatching {
+                    bleClient.sendM88Commands(
+                        listOf(
+                            M88Wifi.buildDownloadDone() to "다운로드 완료 알림",
+                            M88Wifi.buildWifiSwitch(false) to "안경 Wi-Fi 끄기"
+                        ),
+                        withResponse = false,
+                        gapMs = 120L
+                    )
+                }
+                withContext(Dispatchers.IO) { runCatching { hotspot.stop() } }
+                wifiIpWaiter = null
+                state = state.copy(
+                    photoImporting = false,
+                    photoImportStatus = if (success) resultText else "가져오기 실패 — 로그를 확인해 주세요"
+                )
+                if (!success && resultText.isNotBlank() && !auto) {
+                    appendLog("안내", "사진을 못 가져왔습니다. 안경 전원과 'BLE 수신 패킷 로그'를 확인해 주세요.")
+                }
+            }
+        }
+    }
+
+    private fun step(text: String) {
+        state = state.copy(photoImportStatus = text)
+    }
+
+    /** 안경이 `54 04` 로 보내는 IP 를 기다린다. */
+    private suspend fun awaitWifiIp(timeoutMs: Long): String? {
+        val deferred = CompletableDeferred<String?>()
+        wifiIpWaiter = deferred
+        val ip = withTimeoutOrNull(timeoutMs) { deferred.await() }
+        if (wifiIpWaiter === deferred) wifiIpWaiter = null
+        return ip
+    }
+
+    /** 안경 Wi-Fi 상태 알림 처리 */
+    private fun onWifiReported(wifiState: Int, ip: String?) {
+        // 가져오기 중일 때만 기록해 로그를 채우지 않는다 (평소에도 알림이 올 수 있다).
+        if (state.photoImporting || ip != null) {
+            appendLog(
+                "안경",
+                if (ip != null) "안경 Wi-Fi 접속됨 · 내부 IP $ip" else "안경 Wi-Fi 상태 $wifiState"
+            )
+        }
+        if (ip != null) {
+            wifiIpWaiter?.complete(ip)
+        }
+    }
+
+    /** FTP 로 안경의 새 사진만 받아 갤러리에 저장하고, 저장된 Uri 목록을 돌려준다. */
+    private fun fetchNewPhotos(ip: String): List<Uri> {
+        val imported = prefs.getStringSet(KEY_IMPORTED_FILES, emptySet()).orEmpty().toMutableSet()
+        val ftp = GlassesFtp.open(
+            host = ip,
+            port = M88Wifi.FTP_PORT,
+            user = M88Wifi.FTP_USER,
+            password = M88Wifi.FTP_PASSWORD,
+            timeoutMs = 8_000
+        )
+        val saved = ArrayList<Uri>()
+        try {
+            val files = ftp.listFiles()
+                .filter { it.name.endsWith(".jpg", true) || it.name.endsWith(".jpeg", true) }
+                .sortedWith(
+                    compareByDescending<GlassesFtp.RemoteFile> { it.modifiedMs }
+                        .thenByDescending { it.name }
+                )
+            if (files.isEmpty()) return emptyList()
+            // 오래된 것부터 저장해, 갤러리에서 가장 최근 사진이 마지막에 오도록 한다.
+            val targets = files
+                .filterNot { imported.contains("${it.name}:${it.size}") }
+                .take(12)
+                .reversed()
+            if (targets.isEmpty()) return emptyList()
+
+            for (file in targets) {
+                val bytes = ftp.downloadToBytes(file.name)
+                val uri = GlassesGallery.saveJpeg(getApplication(), file.name, bytes)
+                if (uri != null) {
+                    saved.add(uri)
+                    imported.add("${file.name}:${file.size}")
+                }
+            }
+            if (imported.size > 500) {
+                prefs.edit()
+                    .putStringSet(KEY_IMPORTED_FILES, imported.toList().takeLast(400).toSet())
+                    .apply()
+            } else {
+                prefs.edit().putStringSet(KEY_IMPORTED_FILES, imported).apply()
+            }
+        } finally {
+            runCatching { ftp.close() }
+        }
+        return saved
+    }
+
+    fun setAutoImportPhotos(enabled: Boolean) {
+        state = state.copy(autoImportPhotos = enabled)
+        prefs.edit().putBoolean(KEY_AUTO_IMPORT, enabled).apply()
+        appendLog(
+            "시스템",
+            if (enabled) {
+                "안경 버튼으로 사진을 찍으면 Wi-Fi 로 안경에서 직접 가져오도록 켰습니다."
+            } else {
+                "안경 사진 자동 가져오기를 껐습니다. '안경 사진 가져오기' 버튼으로만 가져옵니다."
+            }
+        )
+    }
+
+    fun refreshWifiPermission() {
+        val missing = hotspot.missingPermissions()
+        state = state.copy(
+            wifiPermissionText = if (missing.isEmpty()) "" else "핫스팟 권한 필요"
+        )
+    }
+
+    fun onWifiPermissionDenied() {
+        refreshWifiPermission()
+        appendLog(
+            "안내",
+            "Wi-Fi 권한이 없어 안경 사진을 직접 가져올 수 없습니다. 설정 > 앱 > M88 제미나이 > " +
+                "권한에서 '근처 기기'(안드로이드 13 이상)를 허용해 주세요."
+        )
     }
 
     // ---------------------------------------------------------------- 상태
@@ -2334,6 +2708,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (SessionBridge.actions === bridgeActions) SessionBridge.actions = null
         stopPhotoWatcher()
         wakeListening = false
+        runCatching { hotspot.stop() }
         runCatching { wakeInput?.destroy() }
         runCatching { routeManager.stopDeviceMonitoring() }
         runCatching { audioLink.release() }
