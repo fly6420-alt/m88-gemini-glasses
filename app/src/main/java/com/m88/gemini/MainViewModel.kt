@@ -1402,6 +1402,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     ip = awaitWifiIp(15_000L)
                 }
                 if (ip == null) {
+                    step("안경 IP 보고가 없어 핫스팟 안에서 직접 찾아봅니다…")
+                    ip = withContext(Dispatchers.IO) { GlassesFtp.findGlassesHost() }
+                }
+                if (ip == null) {
                     resultText = "안경이 핫스팟에 붙지 않았습니다. 안경 전원을 켜 둔 채 다시 시도해 주세요. " +
                         "(휴대폰이 5GHz 핫스팟만 열면 안경이 못 붙습니다)"
                     appendLog("안내", resultText)
@@ -1410,7 +1414,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 step("안경 접속됨 (IP $ip)")
 
                 step("안경 사진 목록을 받는 중…")
-                val downloaded = withContext(Dispatchers.IO) { fetchNewPhotos(ip) }
+                val downloaded = try {
+                    withContext(Dispatchers.IO) { fetchNewPhotos(ip) }
+                } catch (e: Exception) {
+                    // IP 는 받았는데 FTP 가 거부된 경우, 핫스팟 안에서 한 번 더 찾아 본다.
+                    step("FTP 접속 실패 — 주소를 다시 찾아봅니다…")
+                    val retryHost = withContext(Dispatchers.IO) { GlassesFtp.findGlassesHost() }
+                    if (retryHost != null && retryHost != ip) {
+                        ip = retryHost
+                        withContext(Dispatchers.IO) { fetchNewPhotos(ip) }
+                    } else {
+                        throw e
+                    }
+                }
                 if (downloaded.isEmpty()) {
                     resultText = "안경에 새로 가져올 사진이 없습니다."
                     appendLog("시스템", resultText)

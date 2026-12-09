@@ -29,6 +29,52 @@ class GlassesFtp private constructor(
     companion object {
         private const val TAG = "GlassesFtp"
 
+        /**
+         * 안경이 IP 를 알려 오지 않을 때를 대비한 마지막 수단.
+         * 휴대폰이 방금 연 핫스팟(192.168.x.0/24) 안에서 FTP(21)가 열린 호스트를 찾는다.
+         * 우리가 만든 임시망 안에서만, .2~.12 만 순서대로 확인한다.
+         */
+        fun findGlassesHost(timeoutMs: Int = 250): String? {
+            val prefixes = ownHotspotPrefixes()
+            for (prefix in prefixes) {
+                for (host in 2..12) {
+                    val ip = "$prefix.$host"
+                    try {
+                        Socket().use { socket ->
+                            socket.connect(InetSocketAddress(ip, 21), timeoutMs)
+                            socket.soTimeout = 800
+                            val greeting = socket.getInputStream()
+                                .bufferedReader(Charsets.UTF_8).readLine()
+                            if (greeting != null && greeting.startsWith("220")) {
+                                Log.d(TAG, "FTP 호스트 발견: $ip")
+                                return ip
+                            }
+                        }
+                    } catch (e: Exception) {
+                        // 닫혀 있거나 안경이 아님 — 다음 주소로
+                    }
+                }
+            }
+            return null
+        }
+
+        /** 휴대폰이 가진 192.168.x 형태의 사설 주소 앞 세 자리 */
+        private fun ownHotspotPrefixes(): List<String> {
+            val out = LinkedHashSet<String>()
+            runCatching {
+                for (nif in java.net.NetworkInterface.getNetworkInterfaces()) {
+                    if (!nif.isUp) continue
+                    for (addr in nif.inetAddresses) {
+                        val host = addr.hostAddress ?: continue
+                        if (host.startsWith("192.168.")) {
+                            out.add(host.substringBeforeLast('.'))
+                        }
+                    }
+                }
+            }
+            return out.toList()
+        }
+
         fun open(
             host: String,
             port: Int = 21,
