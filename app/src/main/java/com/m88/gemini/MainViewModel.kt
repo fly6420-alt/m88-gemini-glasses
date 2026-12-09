@@ -18,6 +18,7 @@ import com.m88.gemini.ble.BleDeviceItem
 import com.m88.gemini.ble.BlePermissions
 import com.m88.gemini.ble.BleState
 import com.m88.gemini.ble.GlassesBleClient
+import com.m88.gemini.ble.GlassesProfile
 import com.m88.gemini.gemini.GeminiLiveClient
 import com.m88.gemini.gemini.GeminiRestClient
 import com.m88.gemini.media.PhotoPermissions
@@ -108,7 +109,9 @@ data class UiState(
     val bleCharging: Boolean = false,
     val bleProtocolSupported: Boolean = false,
     val bleDiagnostics: String = "",
-    val blePermissionText: String = ""
+    val blePermissionText: String = "",
+    val bleProfileText: String = "",
+    val blePacketLog: String = ""
 ) {
     val active: Boolean get() = session == SessionState.LIVE || session == SessionState.CONNECTING
 }
@@ -135,7 +138,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         private const val KEY_BACKGROUND = "background_mode"
         private const val KEY_AUTO_RECONNECT = "auto_reconnect"
         private const val KEY_ENGINE = "engine_mode"
+        private const val KEY_GLASSES_ADDRESS = "glasses_address"
+        private const val KEY_GLASSES_NAME = "glasses_name"
         private const val MAX_LOG = 300
+        private const val MAX_PACKET_LOG = 80
 
         private const val AUTO_PHOTO_PROMPT =
             "방금 M88 안경 카메라로 찍은 사진이야. 무엇이 보이는지 한국어로 두세 문장으로 설명해줘. " +
@@ -193,6 +199,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private var nextLogId = 1L
     private var lastAutoPhotoAt = 0L
+
+    /** 안경 버튼으로 찍혔을 가능성이 있는 최근 사진 (대화가 꺼져 있을 때 받아 둔다) */
+    private var lastPendingPhotoUri: Uri? = null
+    private var lastPendingPhotoAt = 0L
+
+    /** 어떤 채널에서 어떤 hex 가 왔는지 모아 둔 진단 로그 */
+    private val packetLog = ArrayList<String>()
 
     /** '말 멈추기' 를 누른 뒤 현재 응답이 끝날 때까지 재생을 막는다. */
     @Volatile
@@ -272,6 +285,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         )
 
         bleClient.setAutoReconnect(state.autoReconnect)
+        // 앱을 열면 지난번에 쓰던 안경에 자동으로 붙어 본다 (안경 전원이 꺼져 있으면 켜질 때까지 기다린다).
+        mainHandler.postDelayed({ tryAutoConnectSavedGlasses() }, 1_500L)
         applyVoiceSettings()
         tts.setListener(object : TtsSpeaker.Listener {
             override fun onTtsStart() {
@@ -509,7 +524,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         "안경으로 찍은 사진이 자동으로 설명됩니다."
                 )
             }
-            if (state.session == SessionState.LIVE) startPhotoWatcher()
+            if (state.session == SessionState.LIVE || state.bleState == BleState.CONNECTED) startPhotoWatcher()
         } else {
             stopPhotoWatcher()
             appendLog("시스템", "새 사진 자동 설명을 껐습니다.")
@@ -612,12 +627,68 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             override fun onBleState(bleState: BleState, message: String) {
                 mainHandler.post {
                     state = state.copy(bleState = bleState, bleStatusText = message)
+                    if (bleState == BleState.CONNECTED) {
+                        rememberGlasses()
+                    }
                     if (bleState == BleState.DISCONNECTED && !state.autoReconnect) {
                         state = state.copy(
                             bleProtocolSupported = false,
                             bleBattery = -1,
                             bleCharging = false
                         )
+                    }
+                }
+            }
+
+            override fun onProfile(profile: GlassesProfile, summary: String) {
+                mainHandler.post {
+                    state = state.copy(bleProfileText = profile.label)
+                    when (profile) {
+                        GlassesProfile.HEYCYAN -> appendLog(
+                            "안경",
+                            "이 안경은 HeyCyan/Oudmon 계열입니다. 앱에서 직접 촬영을 요청할 수 있습니다."
+                        )
+
+                        GlassesProfile.M88PRO -> appendLog(
+                            "안경",
+                            "M88Pro로 인식했습니다 (56ff · 57ff · fa00 채널). 안경 버튼을 누르면 촬영 신호를 " +
+                                "받아 알려 드리고, 사진은 갤러리에 들어오는 대로 설명합니다."
+                        )
+
+                        GlassesProfile.UNKNOWN -> appendLog(
+                            "안내",
+                            "이 안경의 명령 채널을 알아보지 못했습니다. 'BLE UUID 진단 복사'로 목록을 보내 주시면 " +
+                                "다음 버전에서 맞춰 드립니다."
+                        )
+                    }
+                }
+            }
+
+            override fun onPacketLog(channel: String, hex: String, note: String) {
+                mainHandler.post {
+                    val time = SimpleDateFormat("HH:mm:ss", Locale.KOREA).format(Date())
+                    packetLog.add("$time [$channel] $note")
+                    while (packetLog.size > MAX_PACKET_LOG) packetLog.removeAt(0)
+                    state = state.copy(blePacketLog = packetLog.joinToString("\n"))
+                }
+            }
+
+            override fun onGlassesButton(label: String, hex: String) {
+                mainHandler.post {
+                    appendLog("안경", "🕶️ 안경 버튼/촬영 신호를 받았습니다: $label ($hex)")
+                    if (state.autoPhoto) {
+                        if (photoWatcher == null) startPhotoWatcher()
+                        photoWatcher?.expectPhotoSoon(30_000L)
+                        appendLog(
+                            "시스템",
+                            if (state.session == SessionState.LIVE) {
+                                "사진이 갤러리에 들어오면 바로 설명해 드립니다."
+                            } else {
+                                "사진이 갤러리에 들어오면 알려 드립니다. 대화를 시작하면 바로 설명합니다."
+                            }
+                        )
+                    } else {
+                        appendLog("안내", "'사진 자동 설명'이 꺼져 있습니다. 켜 두면 안경 사진을 바로 설명합니다.")
                     }
                 }
             }
@@ -634,16 +705,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
 
             override fun onProtocolSupported(supported: Boolean) {
-                mainHandler.post {
-                    state = state.copy(bleProtocolSupported = supported)
-                    if (!supported) {
-                        appendLog(
-                            "안내",
-                            "이 안경에는 HeyCyan/Oudmon 명령 채널(de5bf728)이 없습니다. BK7258/Wheat AI 펌웨어일 " +
-                                "가능성이 큽니다. 'BLE UUID 진단 복사'를 눌러 목록을 보내 주시면 다음 버전에서 맞춰 드립니다."
-                        )
-                    }
-                }
+                mainHandler.post { state = state.copy(bleProtocolSupported = supported) }
             }
 
             override fun onThumbnail(jpeg: ByteArray) {
@@ -717,10 +779,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             appendLog("안내", "안경 BLE 에 먼저 연결해 주세요.")
             return
         }
-        if (!state.bleProtocolSupported) {
-            appendLog("안내", "이 안경에는 HeyCyan/Oudmon 명령 채널이 없어 배터리를 읽을 수 없습니다.")
-            return
-        }
         bleClient.queryBattery()
     }
 
@@ -737,9 +795,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (!state.bleProtocolSupported) {
             appendLog(
                 "안내",
-                "이 안경(BK7258/Wheat AI)에는 HeyCyan/Oudmon 명령 채널이 없어 BLE 직접 촬영을 할 수 없습니다. " +
-                    "대신 안경으로 찍은 사진이 갤러리에 들어오면 '새 사진 자동 설명'이 바로 설명합니다. " +
-                    "'BLE UUID 진단 복사'로 목록을 보내 주시면 다음 버전에서 이 안경에 맞춰 드립니다."
+                if (state.bleProfileText.startsWith("M88Pro")) {
+                    "M88Pro 안경은 앱에서 촬영을 시작할 수 없습니다. 안경의 촬영 버튼을 직접 누르면 " +
+                        "사진이 갤러리로 들어오고, 앱이 바로 설명해 줍니다."
+                } else {
+                    "이 안경에는 HeyCyan/Oudmon 명령 채널이 없어 BLE 직접 촬영을 할 수 없습니다. " +
+                        "대신 안경으로 찍은 사진이 갤러리에 들어오면 '새 사진 자동 설명'이 바로 설명합니다."
+                }
             )
             return
         }
@@ -761,6 +823,56 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun notifyDiagnosticsEmpty() {
         appendLog("안내", "진단 목록이 아직 없습니다. '주변 안경 찾기'로 안경에 먼저 연결해 주세요.")
+    }
+
+    fun markPacketLogCopied() {
+        appendLog("시스템", "수신 패킷 로그를 클립보드에 복사했습니다. 피클에게 붙여넣어 보내 주세요.")
+    }
+
+    fun notifyPacketLogEmpty() {
+        appendLog(
+            "안내",
+            "아직 받은 패킷이 없습니다. 안경에 연결한 뒤 안경 버튼을 눌러 보세요. " +
+                "신호가 들어오면 여기에 기록됩니다."
+        )
+    }
+
+    /** 안경 버튼을 눌러 볼 수 있게 60초 동안 신호를 감시한다. */
+    fun watchGlassesButton() {
+        if (state.bleState != BleState.CONNECTED) {
+            appendLog("안내", "먼저 안경에 연결해 주세요.")
+            return
+        }
+        bleClient.watchForButton(60)
+        appendLog("시스템", "60초 동안 안경 버튼 신호를 기다립니다. 지금 안경의 촬영 버튼을 눌러 보세요.")
+    }
+
+    /**
+     * 앱을 열면 지난번에 성공했던 안경에 자동으로 다시 붙는다.
+     * 안경 전원이 꺼져 있으면 켜질 때까지 백그라운드에서 계속 시도한다.
+     */
+    private fun tryAutoConnectSavedGlasses() {
+        if (state.bleState == BleState.CONNECTED || state.bleState == BleState.CONNECTING) return
+        if (!BlePermissions.hasAll(getApplication())) return
+        val address = prefs.getString(KEY_GLASSES_ADDRESS, "").orEmpty()
+        val name = prefs.getString(KEY_GLASSES_NAME, "").orEmpty()
+        if (address.isBlank()) return
+        val label = name.ifBlank { address }
+        state = state.copy(bleDeviceName = label)
+        appendLog("시스템", "지난번에 쓰던 안경($label)에 자동으로 연결합니다…")
+        bleClient.connect(address, label)
+    }
+
+    /** 연결에 성공한 안경을 기억하거나 (다음 실행 때 자동 재연결에 사용) */
+    private fun rememberGlasses() {
+        val address = bleClient.lastConnectedAddress ?: return
+        val name = bleClient.lastConnectedName.ifBlank { state.bleDeviceName }
+        prefs.edit()
+            .putString(KEY_GLASSES_ADDRESS, address)
+            .putString(KEY_GLASSES_NAME, name)
+            .apply()
+        // 안경이 연결되면 대화를 안 하고 있어도 안경 버튼 사진을 잡을 수 있게 감시를 켠다.
+        if (state.autoPhoto) startPhotoWatcher()
     }
 
     // ---------------------------------------------------------------- 상태
@@ -992,6 +1104,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         state = state.copy(session = SessionState.LIVE, micMuted = false)
         appendLog("시스템", "대화를 시작합니다. 안경에 대고 말해 보세요.")
         if (state.autoPhoto) startPhotoWatcher()
+        analyzePendingPhotoSoon()
     }
 
     private fun shutdown(finalState: SessionState) {
@@ -1024,6 +1137,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             runCatching { oldClient?.close() }
             runCatching { routeManager.stopVoiceRoute() }
         }
+
+        // 대화를 끝내도 안경이 붙어 있으면 안경 버튼 사진은 계속 잡아 둔다.
+        if (state.autoPhoto && state.bleState == BleState.CONNECTED) startPhotoWatcher()
     }
 
     // ---------------------------------------------------------------- 텍스트 + TTS 폴백
@@ -1048,7 +1164,27 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             )
         }
         if (state.autoPhoto) startPhotoWatcher()
+        analyzePendingPhotoSoon()
         resumeRestListening()
+    }
+
+    /**
+     * 대화가 꺼져 있는 동안 안경으로 찍힌 사진이 있으면, 대화를 시작하자마자 보낸다.
+     * (안경 버튼으로 찍은 사진을 "대화 시작"만 하면 바로 설명해 주도록)
+     */
+    private fun analyzePendingPhotoSoon() {
+        val uri = lastPendingPhotoUri ?: return
+        if (System.currentTimeMillis() - lastPendingPhotoAt > 5 * 60_000L) {
+            lastPendingPhotoUri = null
+            return
+        }
+        lastPendingPhotoUri = null
+        mainHandler.postDelayed({
+            if (state.session == SessionState.LIVE) {
+                appendLog("시스템", "대화를 시작하기 전에 안경으로 찍은 사진을 설명합니다.")
+                sendPhoto(uri, AUTO_PHOTO_PROMPT)
+            }
+        }, 2_500L)
     }
 
     private fun resumeRestListening() {
@@ -1377,6 +1513,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             bleClient.captureAiPhoto()
             return CaptureOutcome.GLASSES
         }
+        if (state.bleState == BleState.CONNECTED && state.bleProfileText.startsWith("M88Pro")) {
+            // M88Pro 는 앱이 셔터를 누를 수 없다. 안경 버튼으로 찍고, 방금 들어온 사진을 보낸다.
+            appendLog(
+                "안내",
+                "M88Pro는 안경의 촬영 버튼을 직접 눌러야 합니다. 방금 찍힌 사진을 찾아 보냅니다."
+            )
+            val recent = MediaStoreUtils.latestPhotoWithin(getApplication(), 120)
+            if (recent != null) {
+                appendLog("시스템", "📸 최근 안경 사진을 보냅니다 (${recent.displayName}).")
+                sendPhoto(recent.uri, SELF_CAPTURE_PROMPT)
+                return CaptureOutcome.LATEST_GALLERY
+            }
+            bleClient.watchForButton(60)
+            appendLog("시스템", "안경 버튼을 누르면 촬영 신호를 받아 사진을 찾아 드립니다.")
+            return CaptureOutcome.NOT_READY
+        }
         val photo = MediaStoreUtils.latestPhotoWithin(getApplication(), 180)
         if (photo != null) {
             appendLog("시스템", "📸 방금 찍힌 사진을 찾아 보냅니다 (${photo.displayName}).")
@@ -1428,10 +1580,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         photoWatcher = null
     }
 
-    /** 갤러리에 새 사진이 생겼을 때 (대화 중일 때만 설명한다) */
+    /** 갤러리에 새 사진이 생겼을 때 (대화 중이면 바로 설명하고, 아니면 받아 둔다) */
     private fun handleNewPhoto(uri: Uri) {
         if (!state.autoPhoto) return
-        if (state.session != SessionState.LIVE) return
+        if (state.session != SessionState.LIVE) {
+            // 대화가 꺼져 있어도 버리지 않고 기억해 둔다. 대화를 시작하면 바로 설명한다.
+            lastPendingPhotoUri = uri
+            lastPendingPhotoAt = System.currentTimeMillis()
+            appendLog(
+                "안경",
+                "안경으로 찍은 사진이 갤러리에 저장되었습니다. '대화 시작'을 누르면 바로 설명해 드립니다."
+            )
+            return
+        }
 
         val now = System.currentTimeMillis()
         if (now - lastAutoPhotoAt < 4_000L) return
@@ -1630,7 +1791,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         } else {
             appendLog(
                 "안내",
-                "음성 촬영 트리거: 이 안경(BK7258/Wheat AI)은 BLE 직접 촬영이 되지 않습니다. " +
+                "음성 촬영 트리거: 이 안경은 앱이 셔터를 누를 수 없습니다. " +
                     "안경 셔터로 찍으면 갤러리에 들어오는 순간 자동으로 설명합니다."
             )
         }

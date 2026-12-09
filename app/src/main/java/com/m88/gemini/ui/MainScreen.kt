@@ -175,6 +175,28 @@ fun MainScreen(viewModel: MainViewModel) {
         viewModel.markDiagnosticsCopied()
     }
 
+    fun copyPacketLog() {
+        val text = state.blePacketLog
+        if (text.isBlank()) {
+            viewModel.notifyPacketLogEmpty()
+            return
+        }
+        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        if (clipboard == null) {
+            viewModel.notifyPacketLogEmpty()
+            return
+        }
+        val body = buildString {
+            appendLine("=== 안경 수신 패킷 로그 ===")
+            appendLine("안경: ${state.bleDeviceName.ifBlank { "(이름 없음)" }}")
+            if (state.bleProfileText.isNotBlank()) appendLine("판정: ${state.bleProfileText}")
+            appendLine()
+            append(text)
+        }
+        clipboard.setPrimaryClip(ClipData.newPlainText("M88 BLE 패킷", body))
+        viewModel.markPacketLogCopied()
+    }
+
     fun launchCamera() {
         if (viewModel.state.session != SessionState.LIVE) {
             viewModel.notifySessionRequired()
@@ -704,7 +726,9 @@ fun MainScreen(viewModel: MainViewModel) {
                 onBattery = { viewModel.queryGlassesBattery() },
                 onCapture = { viewModel.captureWithGlasses() },
                 onShowDiagnostics = { showBleDiagnostics = true },
-                onCopyDiagnostics = { copyBleDiagnostics() }
+                onCopyDiagnostics = { copyBleDiagnostics() },
+                onCopyPacketLog = { copyPacketLog() },
+                onWatchButton = { viewModel.watchGlassesButton() }
             )
 
             Spacer(Modifier.height(10.dp))
@@ -758,8 +782,9 @@ fun MainScreen(viewModel: MainViewModel) {
 
             Spacer(Modifier.height(6.dp))
             Text(
-                text = "안경 칩셋은 BK7258(Wheat AI)입니다. 안경으로 찍은 사진은 갤러리로 동기화되는 순간 " +
-                    "자동 설명이 문장으로 설명해 주고, HeyCyan/Oudmon 계열 펌웨어라면 위 BLE 카드에서 직접 촬영할 수도 있습니다.",
+                text = "안경으로 찍은 사진은 갤러리로 동기화되는 순간 자동 설명이 문장으로 설명해 주고, " +
+                    "HeyCyan/Oudmon 계열이나 M88Pro(56ff·57ff·fa00) 안경은 BLE 채널까지 자동으로 잡습니다. " +
+                    "안경을 한 번 연결해 두면 전원을 껐다 켜도 알아서 다시 붙습니다.",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -789,7 +814,7 @@ fun MainScreen(viewModel: MainViewModel) {
                         .verticalScroll(rememberScrollState())
                 ) {
                     Text(
-                        text = "이 목록을 그대로 복사해 피클에게 보내 주시면, 이 안경(BK7258/Wheat AI)에 맞는 " +
+                        text = "이 목록을 그대로 복사해 피클에게 보내 주시면, 이 안경 펌웨어에 맞는 " +
                             "UUID 로 정확히 연결해 드릴 수 있습니다.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1220,7 +1245,9 @@ private fun BleCard(
     onBattery: () -> Unit,
     onCapture: () -> Unit,
     onShowDiagnostics: () -> Unit,
-    onCopyDiagnostics: () -> Unit
+    onCopyDiagnostics: () -> Unit,
+    onCopyPacketLog: () -> Unit,
+    onWatchButton: () -> Unit
 ) {
     val connected = state.bleState == BleState.CONNECTED
     val connecting = state.bleState == BleState.CONNECTING
@@ -1276,7 +1303,9 @@ private fun BleCard(
                 color = MaterialTheme.colorScheme.surfaceVariant
             ) {
                 Text(
-                    text = "BK7258 (Wheat AI) 안경 · 어떤 UUID든 자동으로 진단합니다",
+                    text = state.bleProfileText.ifBlank {
+                        "M88 안경 · 연결하면 어떤 UUID 든 자동으로 진단합니다"
+                    },
                     style = MaterialTheme.typography.labelSmall,
                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                 )
@@ -1346,6 +1375,9 @@ private fun BleCard(
             Text(
                 text = if (state.bleProtocolSupported) {
                     "대화 중에 누르면 안경 카메라로 한 장 찍어 제미나이가 안경 스피커로 설명합니다."
+                } else if (state.bleProfileText.startsWith("M88Pro")) {
+                    "M88Pro는 안경의 촬영 버튼으로 찍습니다. 버튼을 누르면 앱이 신호를 받아 " +
+                        "갤러리에 들어온 사진을 바로 설명합니다."
                 } else {
                     "명령 채널이 없으면 자동 촬영 대신 위의 '새 사진 자동 설명'을 쓰세요. " +
                         "아래 진단 목록을 보내 주시면 이 안경에 맞춰 드립니다."
@@ -1354,6 +1386,19 @@ private fun BleCard(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(top = 6.dp)
             )
+
+            if (connected) {
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = onWatchButton,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(44.dp)
+                ) {
+                    Text("🕶️ 안경 버튼 신호 60초 감시", fontSize = 13.sp)
+                }
+            }
 
             Spacer(Modifier.height(8.dp))
             OutlinedButton(
@@ -1380,6 +1425,19 @@ private fun BleCard(
                         .height(50.dp)
                 ) {
                     Text("📋 BLE UUID 진단 복사", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+
+            if (state.blePacketLog.isNotBlank()) {
+                Spacer(Modifier.height(6.dp))
+                OutlinedButton(
+                    onClick = onCopyPacketLog,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(46.dp)
+                ) {
+                    Text("📋 수신 패킷 로그 복사 (${state.blePacketLog.lines().size}줄)", fontSize = 13.sp)
                 }
             }
         }

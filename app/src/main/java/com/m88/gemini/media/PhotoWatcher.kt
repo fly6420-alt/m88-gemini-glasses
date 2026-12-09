@@ -35,6 +35,18 @@ class PhotoWatcher(
     private var lastSeenId = 0L
     private val checkRunnable = Runnable { checkLatest() }
 
+    /** 이 시각까지는 안경 사진이 갤러리에 들어오는지 자주 확인한다. */
+    @Volatile
+    private var expectUntil = 0L
+
+    private val expectRunnable = object : Runnable {
+        override fun run() {
+            if (System.currentTimeMillis() > expectUntil) return
+            checkLatest()
+            handler.postDelayed(this, 1_500L)
+        }
+    }
+
     /** 지금 있는 사진은 기준점으로만 잡고, 이후에 추가되는 사진부터 알린다. */
     fun start(): Boolean {
         if (observer != null) return true
@@ -76,7 +88,20 @@ class PhotoWatcher(
             }
         }
         observer = null
+        expectUntil = 0L
         handler.removeCallbacks(checkRunnable)
+        handler.removeCallbacks(expectRunnable)
+    }
+
+    /**
+     * 안경 버튼/촬영 신호를 받았을 때, 사진이 갤러리에 들어오는지 1.5초 간격으로 확인한다.
+     * Wheat AI 같은 기본 앱이 갤러리로 동기화하기 전까지는 새 사진이 보이지 않으므로
+     * 잠시 넉넉히(기본 25초) 기다린다.
+     */
+    fun expectPhotoSoon(windowMs: Long = 25_000L) {
+        expectUntil = System.currentTimeMillis() + windowMs
+        handler.removeCallbacks(expectRunnable)
+        handler.post(expectRunnable)
     }
 
     private fun schedule() {

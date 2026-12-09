@@ -42,6 +42,25 @@ data class BleDeviceItem(
 
 enum class BleState { UNAVAILABLE, DISCONNECTED, SCANNING, CONNECTING, CONNECTED }
 
+/** 연결한 안경의 펌웨어 계열 */
+enum class GlassesProfile {
+    /** 아직 판단하지 못함 / 모르는 장치 */
+    UNKNOWN,
+
+    /** HeyCyan / Oudmon 계열 — `de5bf728` + 0xBC 프레임으로 직접 촬영 */
+    HEYCYAN,
+
+    /** M88Pro — `56ff`(33f4) / `57ff`(33f6) / `fa00`(ea01) 채널만 있는 펌웨어 */
+    M88PRO;
+
+    val label: String
+        get() = when (this) {
+            UNKNOWN -> "알 수 없는 안경"
+            HEYCYAN -> "HeyCyan/Oudmon 계열 (de5bf728)"
+            M88PRO -> "M88Pro (56ff · 57ff · fa00)"
+        }
+}
+
 /**
  * HeyCyan / Oudmon 계열 BLE 안경 클라이언트.
  *
@@ -65,6 +84,13 @@ class GlassesBleClient(
         fun onBattery(level: Int, charging: Boolean)
         fun onGattMap(text: String)
         fun onProtocolSupported(supported: Boolean)
+        fun onProfile(profile: GlassesProfile, summary: String)
+
+        /** 어떤 notify 채널에서 어떤 바이트가 왔는지 (진단 로그용) */
+        fun onPacketLog(channel: String, hex: String, note: String)
+
+        /** 안경 버튼/촬영 신호를 받았을 때 */
+        fun onGlassesButton(label: String, hex: String)
         fun onThumbnail(jpeg: ByteArray)
         fun onPhotoFailed(reason: String)
         fun onLog(tag: String, text: String)
@@ -95,6 +121,22 @@ class GlassesBleClient(
     private var gatt: BluetoothGatt? = null
     private var writeChar: BluetoothGattCharacteristic? = null
     private var notifyChar: BluetoothGattCharacteristic? = null
+
+    // ---- M88Pro (56ff / 57ff / fa00) 채널
+    private var m88WriteChar: BluetoothGattCharacteristic? = null
+    private var rawWriteChar: BluetoothGattCharacteristic? = null
+    private var aiWriteChar: BluetoothGattCharacteristic? = null
+    private val notifyChannels = LinkedHashMap<String, BluetoothGattCharacteristic>()
+    private val subscribeQueue = ArrayDeque<BluetoothGattCharacteristic>()
+
+    /** 진단한 안경의 펌웨어 계열 */
+    @Volatile
+    var profile: GlassesProfile = GlassesProfile.UNKNOWN
+        private set
+
+    /** 이 시각까지는 해석하지 못한 알림이 와도 '버튼일 수 있음' 으로 알린다. */
+    @Volatile
+    private var buttonWatchUntil = 0L
 
     private val assembler = GlassesProtocol.PacketAssembler()
     private val foundDevices = LinkedHashMap<String, BleDeviceItem>()
@@ -135,8 +177,9 @@ class GlassesBleClient(
     var diagnosticsText: String = ""
         private set
 
-    val isConnected: Boolean get() = gatt != null && writeChar != null
-    val hasCommandChannel: Boolean get() = writeChar != null
+    val isConnected: Boolean get() =
+        gatt != null && (writeChar != null || m88WriteChar != null || rawWriteChar != null)
+    val hasCommandChannel: Boolean get() = writeChar != null || m88WriteChar != null || rawWriteChar != null
 
     // ------------------------------------------------------------ 스캔
 
@@ -249,8 +292,20 @@ class GlassesBleClient(
         manualDisconnect = false
         reconnectAttempts = 0
         cancelReconnect()
+        // 재연결 루프가 다시 붙을 대상이므로 먼저 기억해 둔다.
+        lastAddress = address
+        lastName = name
         connectInternal(address, name)
+        // 블루투스가 꺼져 있는 등 바로 붙지 못했으면 계속 기다린다.
+        if (gatt == null) scheduleReconnect()
     }
+
+    /** 마지막으로 연결한 안경 주소 (자동 재연결용) */
+    val lastConnectedAddress: String? get() = lastAddress
+    val lastConnectedName: String get() = lastName
+
+    /** 지금 GATT 링크가 살아 있는지 (연결 완료 후 true) */
+    val isLinkUp: Boolean get() = gatt != null && servicesDiscovered
 
     /** 자동 재연결 켜기/끄기 (설정 화면) */
     fun setAutoReconnect(enabled: Boolean) {
@@ -261,7 +316,8 @@ class GlassesBleClient(
     private fun connectInternal(address: String, name: String) {
         val localAdapter = adapter
         if (localAdapter == null || localAdapter.isEnabled != true) {
-            listener.onLog("안내", "블루투스가 꺼져 있습니다.")
+            listener.onLog("안내", "블루투스가 꺼져 있습니다. 켜지면 안경에 자동으로 연결합니다 " +
+                "(설정에서 블루투스를 켜 주세요).")
             return
         }
         stopScan()
@@ -309,6 +365,14 @@ class GlassesBleClient(
         gatt = null
         writeChar = null
         notifyChar = null
+        m88WriteChar = null
+        rawWriteChar = null
+        aiWriteChar = null
+        notifyChannels.clear()
+        subscribeQueue.clear()
+        mainHandler.removeCallbacks(subscribeRunnable)
+        profile = GlassesProfile.UNKNOWN
+        buttonWatchUntil = 0L
         servicesDiscovered = false
         discoveryStarted = false
         assembler.reset()
@@ -351,7 +415,15 @@ class GlassesBleClient(
                     assemblyCleanup()
                     listener.onBleState(
                         BleState.DISCONNECTED,
-                        if (wasConnected) "안경 연결이 끊어졌습니다." else "안경에 연결하지 못했습니다 (status=$status)."
+                        if (wasConnected) {
+                            if (autoReconnect && !manualDisconnect) {
+                                "안경 연결이 끊어졌습니다. 전원을 다시 켜면 자동으로 연결합니다."
+                            } else {
+                                "안경 연결이 끊어졌습니다."
+                            }
+                        } else {
+                            "안경에 연결하지 못했습니다 (status=$status)."
+                        }
                     )
                     try {
                         gatt.close()
@@ -361,10 +433,16 @@ class GlassesBleClient(
                     this@GlassesBleClient.gatt = null
                     writeChar = null
                     notifyChar = null
+                    m88WriteChar = null
+                    rawWriteChar = null
+                    aiWriteChar = null
+                    notifyChannels.clear()
+                    subscribeQueue.clear()
+                    mainHandler.removeCallbacks(subscribeRunnable)
                     servicesDiscovered = false
                     discoveryStarted = false
 
-                    // 저절로 끊긴 경우에는 스스로 다시 붙어 본다.
+                    // 저절로 끊긴 경우에는 안경이 다시 켜질 때까지 계속 붙어 본다.
                     if (autoReconnect && !manualDisconnect && lastAddress != null) {
                         scheduleReconnect()
                     }
@@ -380,12 +458,12 @@ class GlassesBleClient(
         }
 
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
-            servicesDiscovered = true
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 discoveryStarted = false
                 listener.onLog("오류", "서비스 목록을 받지 못했습니다 (status=$status).")
                 return
             }
+            servicesDiscovered = true
             mapServices(gatt)
         }
 
@@ -394,7 +472,7 @@ class GlassesBleClient(
             characteristic: BluetoothGattCharacteristic,
             value: ByteArray
         ) {
-            handleIncoming(value)
+            handleIncoming(characteristic.uuid.toString().lowercase(Locale.ROOT), value)
         }
 
         @Deprecated("Deprecated in Java")
@@ -403,7 +481,7 @@ class GlassesBleClient(
             characteristic: BluetoothGattCharacteristic
         ) {
             val value = characteristic.value ?: return
-            handleIncoming(value)
+            handleIncoming(characteristic.uuid.toString().lowercase(Locale.ROOT), value)
         }
 
         @Deprecated("Deprecated in Java")
@@ -429,29 +507,49 @@ class GlassesBleClient(
         }
     }
 
-    /** 끊어진 뒤 스스로 다시 붙어 본다. (2초 → 4초 → … 최대 20초 간격, 6회) */
+    /**
+     * 끊어진 뒤에는 횟수 제한 없이 계속 다시 붙어 본다.
+     *
+     * 안경 전원을 꺼 두면 시도가 실패하지만, 다시 켜면 다음 시도(최대 10초 안)에서 바로 연결된다.
+     * 2초 → 4초 → … 최대 10초 간격으로 무한히 반복하고, 6번째마다 안내 문구를 남긴다.
+     */
     private fun scheduleReconnect() {
+        if (!autoReconnect || manualDisconnect) return
         val address = lastAddress ?: return
         val name = lastName
-        if (reconnectAttempts >= MAX_RECONNECT) {
-            listener.onLog(
-                "안내",
-                "안경 자동 재연결을 $MAX_RECONNECT 회 시도했지만 실패했습니다. '주변 안경 찾기'로 다시 연결해 주세요."
-            )
-            return
-        }
-        reconnectAttempts++
-        val waitMs = minOf(2_000L * reconnectAttempts, 20_000L)
-        listener.onBleState(
-            BleState.CONNECTING,
-            "안경 재연결 시도 ${reconnectAttempts}/$MAX_RECONNECT · ${waitMs / 1000}초 뒤"
-        )
-        reconnectJob?.cancel()
+        if (reconnectJob?.isActive == true) return
         reconnectJob = scope.launch {
-            delay(waitMs)
-            if (manualDisconnect || lastAddress == null) return@launch
-            listener.onLog("시스템", "안경에 다시 연결하는 중… (${reconnectAttempts}/$MAX_RECONNECT)")
-            connectInternal(address, name)
+            while (autoReconnect && !manualDisconnect && lastAddress != null && !isLinkUp) {
+                reconnectAttempts++
+                val waitMs = minOf(2_000L * reconnectAttempts, 10_000L)
+                listener.onBleState(
+                    BleState.CONNECTING,
+                    "안경을 기다리는 중 · ${reconnectAttempts}번째 시도 (${waitMs / 1000}초 간격)"
+                )
+                if (reconnectAttempts == MAX_RECONNECT) {
+                    listener.onLog(
+                        "안내",
+                        "안경이 아직 켜지지 않은 것 같습니다. 전원을 켜면 자동으로 연결됩니다. " +
+                            "(앱을 끄지 말아 주세요)"
+                    )
+                }
+                delay(waitMs)
+                if (manualDisconnect || !autoReconnect || lastAddress == null) break
+                if (isLinkUp) break
+                listener.onLog("시스템", "안경에 다시 연결하는 중… (${reconnectAttempts}번째 시도)")
+                connectInternal(address, name)
+
+                // 연결되거나 GATT 가 정리될 때까지 잠시 기다린 뒤 다음 시도로 넘어간다.
+                var waited = 0L
+                while (waited < 12_000L && !isLinkUp && !manualDisconnect) {
+                    delay(500L)
+                    waited += 500L
+                }
+                if (!isLinkUp && gatt != null) {
+                    // 응답 없이 매달려 있는 GATT 를 정리하고 다음 시도로.
+                    closeGatt(notify = false)
+                }
+            }
         }
     }
 
@@ -471,11 +569,22 @@ class GlassesBleClient(
         }
     }
 
-    /** GATT 전체를 훑어 진단 문자열을 만들고, 명령 채널을 찾아 알림을 구독한다. */
+    /** GATT 전체를 훑어 진단 문자열을 만들고, 알림 채널을 모두 구독한 뒤 펌웨어별로 연결을 마무리한다. */
     private fun mapServices(gatt: BluetoothGatt) {
         val services = gatt.services
         writeChar = null
         notifyChar = null
+        m88WriteChar = null
+        rawWriteChar = null
+        aiWriteChar = null
+        notifyChannels.clear()
+        subscribeQueue.clear()
+
+        var hasSerial = false
+        var hasMain = false
+        var hasRaw = false
+        var hasAi = false
+        var hasOta = false
 
         val sb = StringBuilder()
         sb.appendLine("=== M88 안경 BLE GATT 진단 ===")
@@ -487,62 +596,159 @@ class GlassesBleClient(
         if (advertisedUuids.isNotBlank()) sb.appendLine("광고 UUID: " + advertisedUuids)
         sb.appendLine()
 
-        var foundSerial = false
         for (service in services) {
             val serviceUuid = service.uuid.toString().lowercase(Locale.ROOT)
-            if (serviceUuid == GlassesProtocol.SERVICE_SERIAL_PORT) foundSerial = true
+            when (serviceUuid) {
+                GlassesProtocol.SERVICE_SERIAL_PORT -> hasSerial = true
+                M88Pro.SERVICE_MAIN -> hasMain = true
+                M88Pro.SERVICE_RAW -> hasRaw = true
+                M88Pro.SERVICE_AI -> hasAi = true
+                M88Pro.SERVICE_OTA -> hasOta = true
+            }
             sb.appendLine("서비스 " + service.uuid)
             for (characteristic in service.characteristics) {
                 val properties = describeProperties(characteristic)
+                val characteristicUuid = characteristic.uuid.toString().lowercase(Locale.ROOT)
                 sb.appendLine("  - " + characteristic.uuid + "  [" + properties + "]")
-                when (characteristic.uuid.toString().lowercase(Locale.ROOT)) {
+                when (characteristicUuid) {
                     GlassesProtocol.CHAR_SERIAL_WRITE -> writeChar = characteristic
                     GlassesProtocol.CHAR_SERIAL_NOTIFY -> notifyChar = characteristic
+                    M88Pro.CHAR_MAIN_WRITE -> m88WriteChar = characteristic
+                    M88Pro.CHAR_RAW_WRITE -> rawWriteChar = characteristic
+                    M88Pro.CHAR_AI_WRITE -> aiWriteChar = characteristic
+                }
+                if (isSubscribable(characteristic)) {
+                    val vendorChannel = serviceUuid == M88Pro.SERVICE_MAIN ||
+                        serviceUuid == M88Pro.SERVICE_RAW ||
+                        serviceUuid == M88Pro.SERVICE_AI
+                    if (vendorChannel || characteristicUuid == GlassesProtocol.CHAR_SERIAL_NOTIFY) {
+                        notifyChannels[characteristicUuid] = characteristic
+                    }
                 }
             }
         }
 
+        profile = when {
+            hasSerial && writeChar != null -> GlassesProfile.HEYCYAN
+            hasMain || hasRaw || hasAi -> GlassesProfile.M88PRO
+            else -> GlassesProfile.UNKNOWN
+        }
+
         sb.appendLine()
-        sb.appendLine("판정: " + if (foundSerial && writeChar != null) {
-            "HeyCyan/Oudmon 명령 채널(de5bf728) 있음 — BLE 직접 촬영을 사용할 수 있습니다."
-        } else {
-            "HeyCyan/Oudmon 명령 채널(de5bf728) 없음 — BK7258/Wheat AI 펌웨어일 가능성이 큽니다. " +
-                "이 목록을 복사해 보내 주시면 정확한 UUID 로 맞춰 드립니다."
-        })
+        sb.appendLine("판정: " + profileSummary(profile))
+        if (hasOta) {
+            sb.appendLine("OTA: Dialog SUOTA(0000fef5) 있음 — 펌웨어 업데이트 전용이라 건드리지 않습니다.")
+        }
+        if (notifyChannels.isNotEmpty()) {
+            sb.appendLine(
+                "구독할 알림 채널: " + notifyChannels.keys.joinToString(", ") { it.substring(4, 8) }
+            )
+        }
         if (firmwareText.isNotBlank()) {
             sb.appendLine("펌웨어: " + firmwareText.replace("\n", " / "))
         }
 
         diagnosticsText = sb.toString().trimEnd()
 
-        listener.onProtocolSupported(foundSerial && writeChar != null)
+        listener.onProtocolSupported(profile == GlassesProfile.HEYCYAN)
+        listener.onProfile(profile, profileSummary(profile))
         listener.onGattMap(diagnosticsText)
 
-        val notifiable = notifyChar
-        if (writeChar != null && notifiable != null) {
-            val ok = enableNotify(gatt, notifiable)
-            listener.onLog(
-                "시스템",
-                if (ok) "안경 명령 채널에 연결했습니다. 배터리를 확인합니다."
-                else "명령 채널은 찾았지만 알림 구독에 실패했습니다."
-            )
-            if (ok) {
-                listener.onBleState(BleState.CONNECTED, "$connectedName 연결됨")
-                reconnectAttempts = 0
-                // 알림 구독(CCCD 쓰기)이 끝난 뒤에 명령을 보낸다.
-                mainHandler.postDelayed({
-                    sendCommand(GlassesProtocol.CMD_BATTERY, ByteArray(0))
-                }, 400L)
-                mainHandler.postDelayed({ requestVersion() }, 1_200L)
-            } else {
-                listener.onBleState(BleState.CONNECTED, "$connectedName 연결됨(알림 없음)")
+        if (notifyChannels.isEmpty()) {
+            listener.onBleState(BleState.CONNECTED, "$connectedName 연결됨 · 알림 채널 없음")
+            return
+        }
+        // CCCD 쓰기는 BLE 스택에서 한 번에 하나만 처리되므로 300ms 간격으로 차례로 켠다.
+        subscribeQueue.addAll(notifyChannels.values)
+        mainHandler.post(subscribeRunnable)
+    }
+
+    /** 펌웨어 계열 설명 (진단 문자열·화면용) */
+    private fun profileSummary(profile: GlassesProfile): String = when (profile) {
+        GlassesProfile.HEYCYAN ->
+            "HeyCyan/Oudmon 명령 채널(de5bf728) 있음 — BLE 로 직접 촬영을 요청할 수 있습니다."
+
+        GlassesProfile.M88PRO ->
+            "M88Pro 펌웨어입니다 (56ff 33f3/33f4 · 57ff 33f5/33f6 · fa00 ea01/ea02). " +
+                "안경 버튼을 누르면 33f4/33f6 채널로 신호가 오고, 사진은 휴대폰 갤러리로 들어옵니다."
+
+        GlassesProfile.UNKNOWN ->
+            "알려진 명령 채널이 없습니다. 이 목록과 수신 패킷 로그를 복사해 보내 주시면 정확한 UUID 로 맞춰 드립니다."
+    }
+
+    /** notify/indicate 속성이 있는지 */
+    private fun isSubscribable(characteristic: BluetoothGattCharacteristic): Boolean {
+        val properties = characteristic.properties
+        return properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY != 0 ||
+            properties and BluetoothGattCharacteristic.PROPERTY_INDICATE != 0
+    }
+
+    /** 알림 채널을 하나씩 구독하고, 다 끝나면 펌웨어별 handshake 로 넘어간다. */
+    private val subscribeRunnable = object : Runnable {
+        override fun run() {
+            val localGatt = gatt
+            if (localGatt == null) {
+                subscribeQueue.clear()
+                return
             }
-        } else {
-            listener.onBleState(
+            val next = subscribeQueue.removeFirstOrNull()
+            if (next == null) {
+                startHandshake()
+                return
+            }
+            val shortName = next.uuid.toString().lowercase(Locale.ROOT).substring(4, 8)
+            val ok = enableNotify(localGatt, next)
+            listener.onLog("시스템", "알림 채널 $shortName 구독 " + if (ok) "완료" else "실패")
+            mainHandler.postDelayed(this, 300L)
+        }
+    }
+
+    private fun startHandshake() {
+        if (gatt == null) return
+        when (profile) {
+            GlassesProfile.HEYCYAN -> startHeyCyanHandshake()
+            GlassesProfile.M88PRO -> startM88ProHandshake()
+            GlassesProfile.UNKNOWN -> listener.onBleState(
                 BleState.CONNECTED,
-                "$connectedName 연결됨 · 명령 채널 없음(BK7258 추정)"
+                "$connectedName 연결됨 · 명령 채널 없음"
             )
         }
+    }
+
+    private fun startHeyCyanHandshake() {
+        if (writeChar == null || notifyChar == null) {
+            listener.onBleState(BleState.CONNECTED, "$connectedName 연결됨 · 명령 채널 없음")
+            return
+        }
+        listener.onLog("시스템", "안경 명령 채널에 연결했습니다. 배터리를 확인합니다.")
+        listener.onBleState(BleState.CONNECTED, "$connectedName 연결됨")
+        reconnectAttempts = 0
+        mainHandler.postDelayed({
+            sendCommand(GlassesProtocol.CMD_BATTERY, ByteArray(0))
+        }, 300L)
+        mainHandler.postDelayed({ requestVersion() }, 1_200L)
+    }
+
+    private fun startM88ProHandshake() {
+        listener.onBleState(BleState.CONNECTED, "$connectedName 연결됨 · M88Pro 모드")
+        reconnectAttempts = 0
+        if (m88WriteChar == null) {
+            listener.onLog("안내", "M88Pro 쓰기 채널(33f3)이 없어 명령을 보낼 수 없습니다.")
+            return
+        }
+        listener.onLog("시스템", "M88Pro 안경과 연결됐습니다. 버튼 신호와 배터리를 확인합니다.")
+        mainHandler.postDelayed({ sendM88Frame(M88Pro.buildBindFrame(), "바인딩") }, 200L)
+        mainHandler.postDelayed({ sendM88Frame(M88Pro.buildAppIdFrame(), "앱 ID") }, 600L)
+        mainHandler.postDelayed({ sendM88Frame(M88Pro.buildTimeSyncFrame(), "시간 동기화") }, 1_000L)
+        mainHandler.postDelayed({ sendM88Frame(M88Pro.buildBatteryQuery(), "배터리 조회") }, 1_400L)
+        mainHandler.postDelayed({ sendM88Frame(M88Pro.buildDeviceInfoQuery(), "기기 정보") }, 1_800L)
+        mainHandler.postDelayed({
+            listener.onLog(
+                "안내",
+                "이제 안경의 촬영 버튼을 눌러 보세요. 신호가 들어오면 바로 알려 드립니다."
+            )
+            buttonWatchUntil = System.currentTimeMillis() + 120_000L
+        }, 2_200L)
     }
 
     private fun describeProperties(characteristic: BluetoothGattCharacteristic): String {
@@ -654,9 +860,94 @@ class GlassesBleClient(
 
     // ------------------------------------------------------------ 수신 처리
 
-    private fun handleIncoming(value: ByteArray) {
+    /** 채널 이름 (로그용) */
+    private fun channelLabel(channel: String): String = when (channel) {
+        GlassesProtocol.CHAR_SERIAL_NOTIFY -> "de5bf729"
+        M88Pro.CHAR_MAIN_NOTIFY -> "33f4"
+        M88Pro.CHAR_RAW_NOTIFY -> "33f6"
+        M88Pro.CHAR_AI_NOTIFY -> "ea01"
+        else -> channel.substring(4, 8)
+    }
+
+    /** 어떤 채널에서 어떤 바이트가 왔는지 먼저 기록하고, 채널별로 해석한다. */
+    private fun handleIncoming(channel: String, value: ByteArray) {
+        if (value.isEmpty()) return
+        val hex = M88Pro.hex(value)
+        val label = channelLabel(channel)
+        listener.onPacketLog(label, hex, "$label ${value.size}B $hex")
+
+        val first = value[0].toInt() and 0xFF
+        when {
+            channel == GlassesProtocol.CHAR_SERIAL_NOTIFY -> handleHeyCyanChunk(value)
+            channel == M88Pro.CHAR_MAIN_NOTIFY || channel == M88Pro.CHAR_RAW_NOTIFY -> {
+                if (first == GlassesProtocol.MAGIC) handleHeyCyanChunk(value)
+                else handleM88Frame(label, value)
+            }
+
+            channel == M88Pro.CHAR_AI_NOTIFY -> handleAiFrame(value)
+            first == GlassesProtocol.MAGIC -> handleHeyCyanChunk(value)
+            else -> listener.onLog("안경", "기타 알림($label): $hex")
+        }
+    }
+
+    private fun handleHeyCyanChunk(value: ByteArray) {
         val packets = assembler.feed(value)
         for (packet in packets) handlePacket(packet)
+    }
+
+    /** M88Pro 메인/RAW 채널(20바이트 프레임) 처리 */
+    private fun handleM88Frame(label: String, value: ByteArray) {
+        when (val event = M88Pro.parseEvent(value)) {
+            is M88Pro.Event.Battery -> listener.onBattery(event.level, false)
+
+            is M88Pro.Event.DeviceInfo -> {
+                val text = "M88Pro=" + event.text
+                if (!firmwareText.contains(text)) {
+                    firmwareText = (firmwareText + if (firmwareText.isBlank()) "" else " / ") + text
+                }
+                listener.onLog("안경", "기기 정보: " + event.text)
+                val current = gatt?.let { buildDiagnosticsRefresh(it) }
+                if (current != null) {
+                    diagnosticsText = current
+                    listener.onGattMap(current)
+                }
+            }
+
+            is M88Pro.Event.Button -> {
+                buttonWatchUntil = 0L
+                listener.onGlassesButton(event.label, M88Pro.hex(event.raw))
+            }
+
+            is M88Pro.Event.Ack -> Unit
+
+            is M88Pro.Event.Unknown -> {
+                val hex = M88Pro.hex(event.raw)
+                if (System.currentTimeMillis() < buttonWatchUntil) {
+                    buttonWatchUntil = 0L
+                    listener.onGlassesButton(
+                        "해석하지 못한 신호 — 버튼일 수 있음 (" + M88Pro.opcodeName(event.opcode) + ")",
+                        hex
+                    )
+                } else {
+                    listener.onLog("안경", "$label 해석하지 못한 알림: $hex")
+                }
+            }
+        }
+    }
+
+    /** `0000fa00` AI 채널 응답 */
+    private fun handleAiFrame(value: ByteArray) {
+        val frame = M88Pro.parseAiFrame(value)
+        if (frame == null) {
+            listener.onLog("안경", "AI 채널 알림(${value.size}B): " + M88Pro.hex(value))
+            return
+        }
+        listener.onLog("안경", "AI 채널 응답: " + frame.describe())
+    }
+
+    /** 들어오는 알림을 정해진 시간동안 '버튼일 수 있음' 으로 감시한다. */
+    fun watchForButton(seconds: Int = 60) {
+        buttonWatchUntil = System.currentTimeMillis() + seconds * 1000L
     }
 
     private fun handlePacket(packet: GlassesProtocol.Packet) {
@@ -758,19 +1049,81 @@ class GlassesBleClient(
         }
     }
 
-    /** 배터리 % 조회 (cmd 0x42) */
+    /** M88Pro 메인 채널(33f3)로 20바이트 프레임을 보낸다. */
+    fun sendM88Frame(frame: ByteArray, label: String = "명령") {
+        val localGatt = gatt
+        val target = m88WriteChar
+        if (localGatt == null || target == null) {
+            listener.onLog("안내", "M88Pro 명령 채널(33f3)이 없습니다. BLE 진단을 확인해 주세요.")
+            return
+        }
+        scope.launch {
+            writeMutex.withLock {
+                val ok = writeChunkAuto(localGatt, target, frame)
+                listener.onLog(
+                    "시스템",
+                    "$label 전송 " + if (ok) "완료 (" + M88Pro.hex(frame) + ")" else "실패 (" + M88Pro.hex(frame) + ")"
+                )
+            }
+        }
+    }
+
+    /** 쓰기 속성에 맞춰 WRITE_NO_RESPONSE / WRITE(with response) 를 골라 쓴다. */
+    @Suppress("DEPRECATION")
+    private fun writeChunkAuto(
+        gatt: BluetoothGatt,
+        characteristic: BluetoothGattCharacteristic,
+        chunk: ByteArray
+    ): Boolean {
+        val supportsNoResponse =
+            characteristic.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE != 0
+        val writeType = if (supportsNoResponse) {
+            BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+        } else {
+            BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+        }
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                gatt.writeCharacteristic(characteristic, chunk, writeType) == BluetoothGatt.GATT_SUCCESS
+            } else {
+                characteristic.writeType = writeType
+                characteristic.value = chunk
+                gatt.writeCharacteristic(characteristic)
+            }
+        } catch (e: SecurityException) {
+            false
+        }
+    }
+
+    /** 배터리 % 조회 (HeyCyan: cmd 0x42 / M88Pro: opcode 0x0B) */
     fun queryBattery() {
-        sendCommand(GlassesProtocol.CMD_BATTERY, ByteArray(0))
+        when (profile) {
+            GlassesProfile.M88PRO -> sendM88Frame(M88Pro.buildBatteryQuery(), "배터리 조회")
+            else -> sendCommand(GlassesProtocol.CMD_BATTERY, ByteArray(0))
+        }
     }
 
     /** 일반 사진 촬영 (cmd 0x41, `02 01 01`) — 썸네일은 오지 않는다. */
     fun takePhoto() {
+        if (profile == GlassesProfile.M88PRO) {
+            listener.onPhotoFailed(
+                "M88Pro 안경은 휴대폰에서 촬영을 시작할 수 없습니다. 안경의 촬영 버튼을 직접 눌러 주세요."
+            )
+            return
+        }
         listener.onLog("시스템", "안경에 사진 촬영을 요청했습니다.")
         sendCommand(GlassesProtocol.CMD_GLASSES_CONTROL, GlassesProtocol.PAYLOAD_TAKE_PHOTO)
     }
 
     /** AI 사진 촬영 후 썸네일(JPEG) 수신. 결과는 [Listener.onThumbnail] 로 온다. */
     fun captureAiPhoto(timeoutMs: Long = 15_000L) {
+        if (profile == GlassesProfile.M88PRO) {
+            listener.onPhotoFailed(
+                "M88Pro 안경은 앱에서 촬영을 시작할 수 없습니다. 안경의 촬영 버튼을 직접 누르면 " +
+                    "사진이 갤러리로 들어오고 앱이 바로 설명해 줍니다."
+            )
+            return
+        }
         if (gatt == null || writeChar == null) {
             listener.onPhotoFailed("안경 명령 채널이 없어 BLE 로 직접 찍을 수 없습니다.")
             return
