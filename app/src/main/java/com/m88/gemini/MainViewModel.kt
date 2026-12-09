@@ -1255,6 +1255,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             state.session != SessionState.IDLE -> "대화 중 · 호출어는 쉼"
             !hasRecordPermission() -> "마이크 권한 필요"
             input == null -> "준비 중…"
+            !input.isAvailable() -> "음성 인식 서비스 없음"
             input.isListening -> "듣는 중 · \"자비스\""
             wakeListening -> "다시 듣는 중… (${input.restartCount}회 재시작)"
             else -> "대기 멈춤 · 곧 다시 켭니다"
