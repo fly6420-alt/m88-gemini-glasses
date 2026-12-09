@@ -333,6 +333,9 @@ object M88Pro {
     fun buildFindFrame(intensity: Int = 0x0A): ByteArray =
         buildFrame(OP_FIND_DEVICE, byteArrayOf(intensity.coerceIn(1, 255).toByte()))
 
+    /** 바이트 배열을 소문자 hex 문자열로 (진단 로그용) */
+    fun hex(data: ByteArray): String = data.joinToString("") { "%02x".format(it) }
+
     /** 프레임을 20바이트로 맞춘다(짧으면 0 패딩, 길면 자른다). */
     fun normalize(data: ByteArray): ByteArray {
         if (data.size == PACKET_SIZE) return data
