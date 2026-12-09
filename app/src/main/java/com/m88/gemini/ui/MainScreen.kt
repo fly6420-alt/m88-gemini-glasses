@@ -280,7 +280,8 @@ fun MainScreen(viewModel: MainViewModel) {
             StatusCard(
                 state = state,
                 onTryConnectAudio = { viewModel.tryConnectGlassesAudio() },
-                onOpenBluetoothSettings = { viewModel.openBluetoothSettings() }
+                onOpenBluetoothSettings = { viewModel.openBluetoothSettings() },
+                onToggleWakeWord = { viewModel.setWakeWordEnabled(it) }
             )
             Spacer(Modifier.height(12.dp))
 
@@ -642,21 +643,50 @@ fun MainScreen(viewModel: MainViewModel) {
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold
                     )
+                    val m88Pro = state.bleProfileText.startsWith("M88Pro")
                     Text(
-                        text = "한 번 누르면 안경 카메라 → 최근 사진 → 휴대폰 카메라 순서로 찍어 바로 물어봅니다. " +
-                            "안경 버튼을 두 번 눌러도 같은 동작입니다.",
+                        text = if (m88Pro) {
+                            "M88Pro 는 앱에서 셔터를 누를 수 없습니다. 안경 본체 촬영 버튼을 누르면 " +
+                                "사진이 갤러리에 들어오는 순간 앱이 바로 설명합니다."
+                        } else {
+                            "한 번 누르면 안경 카메라 → 최근 사진 → 휴대폰 카메라 순서로 찍어 바로 물어봅니다. " +
+                                "안경 버튼을 두 번 눌러도 같은 동작입니다."
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Spacer(Modifier.height(8.dp))
-                    Button(
-                        onClick = { oneTouchCapture() },
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(54.dp)
-                    ) {
-                        Text("📸 원터치로 찍고 물어보기", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                    if (m88Pro) {
+                        // M88Pro 는 앱 촬영이 안 되므로 동작하지 않는 버튼을 숨기고 안내로 바꿉니다.
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                                Text(
+                                    text = "🕶️ 안경 본체 버튼을 눌러 찍으면 자동 설명",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = "대화 중 통화모드(SCO)에서는 안경 버튼이 잠길 수 있습니다. " +
+                                        "아래 '안경 마이크'를 끄면 대화 중에도 버튼을 쓸 수 있습니다.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    } else {
+                        Button(
+                            onClick = { oneTouchCapture() },
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(54.dp)
+                        ) {
+                            Text("📸 원터치로 찍고 물어보기", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                        }
                     }
                     Spacer(Modifier.height(6.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -691,6 +721,44 @@ fun MainScreen(viewModel: MainViewModel) {
                             Text("🗂 갤러리", fontSize = 12.sp)
                         }
                     }
+                }
+            }
+
+            Spacer(Modifier.height(10.dp))
+
+            // ---------------------------------------------------------- 안경 마이크(통화모드) 선택
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surface,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            text = "🕶️ 안경 마이크 사용 (통화모드)",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = if (state.glassesMic) {
+                                "안경 마이크·스피커를 통화(SCO) 경로로 씁니다. 음질이 통화용이라 좋지만, " +
+                                    "이때는 안경 본체 촬영 버튼이 잠깁니다."
+                            } else {
+                                "폰 마이크로 듣고 소리는 안경 스피커(미디어)로 보냅니다. 통화모드가 아니라서 " +
+                                    "대화 중에도 안경 촬영 버튼을 쓸 수 있습니다."
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Switch(
+                        checked = state.glassesMic,
+                        onCheckedChange = { viewModel.setGlassesMic(it) }
+                    )
                 }
             }
 
@@ -1024,7 +1092,8 @@ private fun SessionBadge(session: SessionState) {
 private fun StatusCard(
     state: UiState,
     onTryConnectAudio: () -> Unit,
-    onOpenBluetoothSettings: () -> Unit
+    onOpenBluetoothSettings: () -> Unit,
+    onToggleWakeWord: (Boolean) -> Unit
 ) {
     // 오디오(HFP/A2DP)와 BLE 를 따로 보여 준다. BLE 만 붙어 있어도 "연결 안 됨" 으로 보이지 않게.
     val audioReady = state.glassesConnected
@@ -1139,6 +1208,32 @@ private fun StatusCard(
                     else -> Color(0xFF9E9E9E)
                 }
             )
+            Spacer(Modifier.height(6.dp))
+            HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        text = "🎙️ 호출어 대기 (\"자비스\")",
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                    Text(
+                        text = if (state.session == SessionState.IDLE) {
+                            "\"자비스\" 라고 말하면 대화를 시작합니다 · 삼성 폰은 띠링 소리가 날 수 있어요"
+                        } else {
+                            "대화 중에는 호출어를 듣지 않습니다"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = state.wakeWordEnabled,
+                    onCheckedChange = onToggleWakeWord
+                )
+            }
         }
     }
 }

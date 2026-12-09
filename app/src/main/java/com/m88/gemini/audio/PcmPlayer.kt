@@ -10,8 +10,12 @@ import java.util.concurrent.TimeUnit
 /**
  * Gemini 가 보내준 24kHz / 16bit / 모노 PCM 을 이어서 재생한다.
  * 사용자가 말을 시작하면(interrupted) [flush] 로 버퍼를 비워 바로 끊는다.
+ *
+ * @param useMediaUsage true 면 통화(USAGE_VOICE_COMMUNICATION) 대신 미디어(USAGE_MEDIA) 로 재생한다.
+ *   통화모드(SCO)를 열지 않고 A2DP 로 안경 스피커에만 소리를 보내고 싶을 때 쓴다.
+ *   (M88Pro 는 통화 중에 안경 촬영 버튼이 잠기기 때문에 필요한 옵션)
  */
-class PcmPlayer {
+class PcmPlayer(private val useMediaUsage: Boolean = false) {
 
     companion object {
         const val SAMPLE_RATE = 24_000
@@ -59,7 +63,10 @@ class PcmPlayer {
             AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                        .setUsage(
+                            if (useMediaUsage) AudioAttributes.USAGE_MEDIA
+                            else AudioAttributes.USAGE_VOICE_COMMUNICATION
+                        )
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                         .build()
                 )

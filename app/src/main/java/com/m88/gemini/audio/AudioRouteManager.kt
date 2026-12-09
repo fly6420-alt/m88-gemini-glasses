@@ -171,6 +171,39 @@ class AudioRouteManager(private val context: Context) {
         }
     }
 
+    /**
+     * 통화(SCO) 모드를 열지 않는 경로: **폰 마이크**로 듣고, 소리는 **미디어(A2DP)** 로 보낸다.
+     *
+     * 안경이 "통화 중" 으로 인식하면 본체 촬영 버튼이 잠기는 모델(M88Pro)에서, 대화를 하면서도
+     * 안경 촬영 버튼을 쓸 수 있게 하려고 만든 경로다. 블루투스 장치의 모드/경로는 건드리지 않고
+     * `MODE_NORMAL` 만 유지하므로 안경은 통화 상태가 되지 않는다.
+     */
+    @Suppress("DEPRECATION")
+    fun startPhoneMicMediaRoute(): RouteInfo {
+        try {
+            audioManager.mode = AudioManager.MODE_NORMAL
+        } catch (e: Exception) {
+            // 무시
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            runCatching { audioManager.clearCommunicationDevice() }
+        } else {
+            runCatching {
+                audioManager.stopBluetoothSco()
+                audioManager.isBluetoothScoOn = false
+            }
+        }
+        runCatching { audioManager.isSpeakerphoneOn = false }
+        activeDeviceName = null
+
+        val device = bluetoothAudioDevice()
+        if (device != null) {
+            val name = device.productName?.toString().orEmpty().ifEmpty { "블루투스 오디오" }
+            return RouteInfo("$name (미디어 · 폰 마이크)", true)
+        }
+        return RouteInfo("휴대폰 마이크 · 스피커", false)
+    }
+
     @Suppress("DEPRECATION")
     private fun setSpeakerphone(on: Boolean) {
         try {

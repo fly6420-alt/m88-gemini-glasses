@@ -73,6 +73,8 @@ data class UiState(
     val model: String = GeminiLiveClient.DEFAULT_MODEL,
     val restModel: String = "gemini-2.5-flash",
     val useBluetooth: Boolean = true,
+    /** 안경 마이크(통화모드) 사용. 끄면 폰 마이크 + 안경 스피커(미디어) 로 동작해 안경 촬영 버튼을 쓸 수 있다. */
+    val glassesMic: Boolean = true,
     val engine: EngineMode = EngineMode.LIVE,
     val answerLength: AnswerLength = AnswerLength.NORMAL,
     val voiceName: String = "Aoede",
@@ -97,6 +99,8 @@ data class UiState(
     val session: SessionState = SessionState.IDLE,
     val log: List<LogEntry> = emptyList(),
     val autoPhoto: Boolean = true,
+    /** 대기 중에 "제미나이"·"피클" 호출어를 듣고 대화를 시작할지 */
+    val wakeWordEnabled: Boolean = true,
     val photoPermissionText: String = "사진 접근 권한 없음",
     val listening: Boolean = false,
     val thinking: Boolean = false,
@@ -130,7 +134,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         private const val KEY_MODEL = "model"
         private const val KEY_REST_MODEL = "rest_model"
         private const val KEY_BLUETOOTH = "use_bluetooth"
+        private const val KEY_GLASSES_MIC = "glasses_mic"
         private const val KEY_AUTO_PHOTO = "auto_photo"
+        private const val KEY_WAKE_WORD = "wake_word"
         private const val KEY_MODE = "assistant_mode"
         private const val KEY_VOICE_TRIGGER = "voice_trigger"
         private const val KEY_CUSTOM_PROMPT = "custom_prompt"
@@ -169,6 +175,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
         /** 음성 촬영 트리거가 반응하는 말. */
         private val CAPTURE_PHRASES = listOf("찍어", "찍을게", "찍어줘", "지금 보고 있는", "이거 봐")
+
+        /**
+         * 호출어 — 대화를 켜지 않은 상태에서 이 말이 들리면 대화를 시작한다.
+         * 사용자가 정한 호출어는 "자비스" 이고, 음성 인식이 흔히 돌려주는 변형도 같이 받는다.
+         * 비교할 때는 공백을 지우고 소문자로 맞춘다.
+         */
+        private const val WAKE_WORD = "자비스"
+
+        /** "자비스야", "헤이 자비스", "제이비스" 같은 인식 변형 */
+        private val WAKE_VARIANTS = listOf("자비스", "자비스야", "헤이자비스", "자비스시작", "제이비스")
+
+        /** 짧게 줄여 부르는 형태 — 길이가 짧을 때만 인정한다 */
+        private const val WAKE_SHORT = "자비"
     }
 
     private val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -185,6 +204,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 대기 상태에서 TTS 를 안경 통화 경로로 보내고 있는지 */
     private var standbyRouteActive = false
+
+    /** 호출어 대기용 음성 인식 (LIVE 세션의 마이크와 동시에 쓸 수 없어 따로 둔다) */
+    private var wakeInput: SpeechInput? = null
+
+    /** 지금 호출어를 듣고 있는지 */
+    private var wakeListening = false
+
+    /** 호출어 오인 반복 방지 */
+    private var lastWakeAt = 0L
+
+    /** 호출어 인식 오류를 대화 기록에 되풀이해 쓰지 않기 위한 플래그 */
+    private var wakeErrorLogged = false
 
     private var player: PcmPlayer? = null
     private var recorder: PcmRecorder? = null
@@ -268,6 +299,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 .ifBlank { GeminiLiveClient.DEFAULT_MODEL },
             restModel = prefs.getString(KEY_REST_MODEL, "").orEmpty().ifBlank { "gemini-2.5-flash" },
             useBluetooth = prefs.getBoolean(KEY_BLUETOOTH, true),
+            glassesMic = prefs.getBoolean(KEY_GLASSES_MIC, true),
             engine = runCatching {
                 EngineMode.valueOf(
                     prefs.getString(KEY_ENGINE, EngineMode.LIVE.name).orEmpty()
@@ -288,6 +320,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             autoReconnect = prefs.getBoolean(KEY_AUTO_RECONNECT, true),
             customPrompt = prefs.getString(KEY_CUSTOM_PROMPT, "").orEmpty(),
             autoPhoto = prefs.getBoolean(KEY_AUTO_PHOTO, true),
+            wakeWordEnabled = prefs.getBoolean(KEY_WAKE_WORD, true),
             voiceTrigger = prefs.getBoolean(KEY_VOICE_TRIGGER, false),
             mode = runCatching {
                 AssistantMode.valueOf(
@@ -304,6 +337,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         mainHandler.postDelayed({
             startGlassesAudioLink()
             tryAutoConnectSavedGlasses()
+            startWakeListening()
         }, 1_500L)
         // 안경 전원을 켜고 끄면(오디오 장치 추가/제거) 화면 상태를 바로 갱신한다.
         routeManager.startDeviceMonitoring { mainHandler.post { onAudioDevicesChanged() } }
@@ -363,6 +397,28 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun onUseBluetoothChange(useBluetooth: Boolean) {
         state = state.copy(useBluetooth = useBluetooth)
         prefs.edit().putBoolean(KEY_BLUETOOTH, useBluetooth).apply()
+    }
+
+    /**
+     * 안경 마이크(통화모드) 켜기/끄기.
+     * 끄면 앱이 통화모드(SCO)를 열지 않아서, 대화 중에도 안경 본체의 촬영 버튼을 쓸 수 있다.
+     * (M88Pro 는 통화 중으로 잡히면 버튼이 잠긴다)
+     */
+    fun setGlassesMic(enabled: Boolean) {
+        if (state.glassesMic == enabled) return
+        state = state.copy(glassesMic = enabled)
+        prefs.edit().putBoolean(KEY_GLASSES_MIC, enabled).apply()
+        appendLog(
+            "시스템",
+            if (enabled) {
+                "🕶️ 안경 마이크(통화모드)를 켰습니다. 안경 마이크로 듣고 안경 스피커로 들려줍니다. " +
+                    "이 모드에서는 안경이 통화 중으로 잡혀 본체 촬영 버튼이 잠길 수 있습니다."
+            } else {
+                "🕶️ 폰 마이크 모드로 바꿨습니다. 폰 마이크로 듣고 소리는 안경 스피커(미디어)로 보냅니다. " +
+                    "통화모드가 아니라서 대화 중에도 안경 촬영 버튼을 쓸 수 있습니다."
+            }
+        )
+        reconfigureIfLive()
     }
 
     fun setAnswerLength(length: AnswerLength) {
@@ -1052,6 +1108,88 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
+    // ---------------------------------------------------------------- 호출어 대기
+
+    /**
+     * 대화를 켜지 않은 상태에서 "제미나이", "피클" 같은 호출어를 듣고 대화를 시작한다.
+     * SpeechRecognizer 는 LIVE 세션의 마이크와 같이 쓸 수 없으므로 세션이 시작되면 반드시 끊는다.
+     */
+    private fun startWakeListening() {
+        if (!state.wakeWordEnabled) return
+        if (state.session != SessionState.IDLE) return
+        if (!hasRecordPermission()) return
+        if (wakeListening) return
+        val input = wakeInput ?: SpeechInput(getApplication()).also { wakeInput = it }
+        if (!input.isAvailable()) return
+        wakeListening = true
+        wakeErrorLogged = false
+        input.start(object : SpeechInput.Listener {
+            override fun onPartial(text: String) {
+                onWakeHeard(text)
+            }
+
+            override fun onFinal(text: String) {
+                onWakeHeard(text)
+            }
+
+            override fun onError(message: String) {
+                // 되풀이되는 네트워크 오류로 기록을 채우지 않는다.
+                if (!wakeErrorLogged) {
+                    wakeErrorLogged = true
+                    appendLog("안내", "호출어 인식: $message")
+                }
+            }
+        }, continuousMode = true)
+        appendLog(
+            "시스템",
+            "🎙️ 호출어 대기 중입니다. \"자비스\" 라고 말하면 대화를 시작합니다."
+        )
+    }
+
+    private fun stopWakeListening() {
+        if (!wakeListening) return
+        wakeListening = false
+        runCatching { wakeInput?.stop() }
+    }
+
+    /** 호출어가 들렸는지 확인하고, 들렸으면 대화를 시작한다. */
+    private fun onWakeHeard(text: String) {
+        if (!wakeListening) return
+        if (state.session != SessionState.IDLE) return
+        val normalized = text.replace(" ", "").lowercase(Locale.KOREA)
+        if (normalized.isBlank()) return
+        val hit = WAKE_VARIANTS.any { normalized.contains(it) } ||
+            (normalized.length <= 8 && normalized.contains(WAKE_SHORT))
+        if (!hit) return
+        val now = System.currentTimeMillis()
+        if (now - lastWakeAt < 3_000L) return
+        lastWakeAt = now
+
+        appendLog("나", text)
+        appendLog("시스템", "🎙️ \"$WAKE_WORD\" 를 들었습니다. 대화를 시작합니다.")
+        // 마이크를 비운 뒤에 Live 세션을 시작한다 (인식기와 녹음이 부딪히지 않게).
+        stopWakeListening()
+        mainHandler.postDelayed({
+            if (state.session == SessionState.IDLE) startSession() else startWakeListening()
+        }, 350L)
+    }
+
+    /** 설정 스위치: 호출어 대기 켜기/끄기 (삼성 폰에서 나는 띠링 소리가 거슬리면 끈다) */
+    fun setWakeWordEnabled(enabled: Boolean) {
+        state = state.copy(wakeWordEnabled = enabled)
+        prefs.edit().putBoolean(KEY_WAKE_WORD, enabled).apply()
+        if (enabled) {
+            appendLog("시스템", "🎙️ 호출어 대기를 켰습니다. \"$WAKE_WORD\" 라고 말해 보세요.")
+            if (state.session == SessionState.IDLE) startWakeListening()
+        } else {
+            stopWakeListening()
+            appendLog(
+                "시스템",
+                "호출어 대기를 껐습니다. 대화는 '실시간 대화 시작' 버튼이나 안경 버튼으로 시작합니다."
+            )
+        }
+    }
+
     // ---------------------------------------------------------------- 상태
 
     private fun refreshRoute() {
@@ -1068,6 +1206,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (state.session != SessionState.LIVE) return
         if (state.engine != EngineMode.LIVE) return
         if (!state.useBluetooth) return
+        // 폰 마이크 모드에서는 통화 경로를 잡지 않는다 (안경 촬영 버튼 유지).
+        if (!state.glassesMic) return
         if (routeManager.bluetoothAudioDevice() == null) return
         if (routeManager.isBluetoothRouteActive()) return
         val now = System.currentTimeMillis()
@@ -1120,6 +1260,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
 
+        // 호출어 인식기와 Live 마이크가 부딪히지 않게 먼저 끊는다.
+        stopWakeListening()
+
         if (state.backgroundMode) {
             AssistantService.start(getApplication())
             state = state.copy(foregroundService = true)
@@ -1135,16 +1278,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         suppressPlayback = false
         appendLog("시스템", "Gemini Live에 연결하는 중…")
 
-        val route = routeManager.startVoiceRoute(state.useBluetooth)
+        // 안경 마이크를 끄면 통화모드(SCO)를 열지 않는다 — 안경 촬영 버튼이 잠기지 않게.
+        val mediaOnly = state.useBluetooth && !state.glassesMic
+        val route = if (mediaOnly) {
+            routeManager.startPhoneMicMediaRoute()
+        } else {
+            routeManager.startVoiceRoute(state.useBluetooth)
+        }
         state = state.copy(routeLabel = route.label, glassesConnected = route.isBluetooth)
         appendLog("시스템", "오디오 경로: ${route.label}")
-        tts.streamType = if (route.isBluetooth) {
+        tts.streamType = if (route.isBluetooth && state.glassesMic) {
             android.media.AudioManager.STREAM_VOICE_CALL
         } else {
             android.media.AudioManager.STREAM_MUSIC
         }
 
-        val newPlayer = PcmPlayer()
+        val newPlayer = PcmPlayer(useMediaUsage = mediaOnly)
         if (!newPlayer.start()) {
             appendLog("오류", "스피커를 열지 못했습니다.")
             shutdown(SessionState.ERROR)
@@ -1318,15 +1467,28 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         // 대화를 끝내도 안경이 붙어 있으면 안경 버튼 사진은 계속 잡아 둔다.
         if (state.autoPhoto && state.bleState == BleState.CONNECTED) startPhotoWatcher()
         standbyRouteActive = false
+
+        // 대화가 끝나면 호출어 대기를 다시 켠다.
+        // (모드 변경 등으로 잠깐 끊었다가 다시 연결하는 중이면 1.5초 뒤 상태를 보고 건너뛴다)
+        if (finalState == SessionState.IDLE) {
+            mainHandler.postDelayed({
+                if (state.session == SessionState.IDLE) startWakeListening()
+            }, 1_500L)
+        }
     }
 
     // ---------------------------------------------------------------- 텍스트 + TTS 폴백
 
     private fun startRestSession() {
         state = state.copy(session = SessionState.LIVE, engine = EngineMode.REST)
-        val route = routeManager.startVoiceRoute(state.useBluetooth)
+        val mediaOnly = state.useBluetooth && !state.glassesMic
+        val route = if (mediaOnly) {
+            routeManager.startPhoneMicMediaRoute()
+        } else {
+            routeManager.startVoiceRoute(state.useBluetooth)
+        }
         state = state.copy(routeLabel = route.label, glassesConnected = route.isBluetooth)
-        tts.streamType = if (route.isBluetooth) {
+        tts.streamType = if (route.isBluetooth && state.glassesMic) {
             android.media.AudioManager.STREAM_VOICE_CALL
         } else {
             android.media.AudioManager.STREAM_MUSIC
@@ -1514,28 +1676,29 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * 대기 상태의 음성 출력. 안경 오디오가 붙어 있으면 통화 경로(SCO)로 잠시 잡아
-     * 안경 스피커로 들리게 하고, 끝나면 원래대로 돌려놓는다.
+     * 대기 상태의 음성 출력.
+     *
+     * 통화모드(SCO)를 **열지 않고** 미디어(A2DP) 스트림으로만 읽는다. 그래야 M88Pro 안경이
+     * "통화 중" 으로 잡혀 본체 촬영 버튼이 잠기는 일이 없고, A2DP 로 붙어 있는 안경 스피커로
+     * 그대로 들린다.
      */
     private fun speakInStandby(text: String) {
-        val useGlasses = state.useBluetooth && routeManager.bluetoothAudioDevice() != null
-        if (useGlasses) {
-            val route = routeManager.startVoiceRoute(true)
-            state = state.copy(routeLabel = route.label, glassesConnected = route.isBluetooth)
-            if (route.isBluetooth) {
-                standbyRouteActive = true
-                tts.streamType = android.media.AudioManager.STREAM_VOICE_CALL
-                appendLog("시스템", "안경 스피커로 읽어 드립니다 (${route.label}).")
-                // SCO(통화 경로)가 자리 잡을 시간을 조금 준다.
-                mainHandler.postDelayed({
-                    if (state.session != SessionState.LIVE) tts.speak(text)
-                }, 700L)
-                return
-            }
-        }
-        tts.streamType = android.media.AudioManager.STREAM_MUSIC
         standbyRouteActive = false
+        tts.streamType = android.media.AudioManager.STREAM_MUSIC
+        ensureGlassesMediaRoute()
+        applyVoiceSettings()
         tts.speak(text)
+    }
+
+    /** 대기 중 설명이 안경(A2DP) 스피커로 나가도록 준비한다. SCO·통화모드는 절대 열지 않는다. */
+    private fun ensureGlassesMediaRoute() {
+        if (!state.useBluetooth) return
+        if (routeManager.bluetoothAudioDevice() != null) {
+            refreshRoute()
+            return
+        }
+        // 아직 안경 오디오가 없으면 연결을 한 번 시도한다. (이번 소리는 폰 스피커, 연결되면 다음부터 안경)
+        tryConnectGlassesAudio(auto = true)
     }
 
     /** 대기 상태 음성 출력이 끝나면 오디오 경로를 원래대로 되돌린다. */
@@ -2166,6 +2329,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         super.onCleared()
         if (SessionBridge.actions === bridgeActions) SessionBridge.actions = null
         stopPhotoWatcher()
+        wakeListening = false
+        runCatching { wakeInput?.destroy() }
         runCatching { routeManager.stopDeviceMonitoring() }
         runCatching { audioLink.release() }
         runCatching { speechInput?.destroy() }
