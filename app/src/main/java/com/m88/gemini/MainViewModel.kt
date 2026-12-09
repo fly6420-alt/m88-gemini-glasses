@@ -338,6 +338,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             startGlassesAudioLink()
             tryAutoConnectSavedGlasses()
             startWakeListening()
+            // 안경을 아직 연결하지 않았어도, 사진이 갤러리에 들어오면 바로 설명할 수 있게 감시를 켜 둔다.
+            if (state.autoPhoto) startPhotoWatcher()
         }, 1_500L)
         // 안경 전원을 켜고 끄면(오디오 장치 추가/제거) 화면 상태를 바로 갱신한다.
         routeManager.startDeviceMonitoring { mainHandler.post { onAudioDevicesChanged() } }
