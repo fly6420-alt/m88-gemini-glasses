@@ -12,6 +12,8 @@ package com.m88.gemini.ble
  * - `0x54 0x13 0x01` Wi-Fi 켜기 (안경이 휴대폰 핫스팟에 접속), `0x00` 끄기
  * - `0x54 0x04` (안경 → 앱) Wi-Fi 상태: byte2 = 상태(2=접속됨), byte3~6 = 안경의 IPv4
  * - `0x54 0x05` 남은 사진/동영상 개수 조회, `0x54 0x06` (안경 → 앱) 개수 응답
+ *   → **M88Pro 는 촬영 버튼으로 사진이 저장되면 `54 06 <n>` 의 n 이 1 늘어난다.**
+ *     (2026-12-09 실물 로그: 0x28 → 0x29 → 0x2a. `06 02` 버튼 이벤트는 오지 않는다)
  * - `0x54 0x07` 사진 다운로드 완료 알림
  *
  * 사진 자체는 안경 안의 FTP 서버(포트 21, 사용자 `bk7258`, 비밀번호 `123456`)에서 받는다.
@@ -112,11 +114,25 @@ object M88Wifi {
         return WifiState(state, if (valid) ip else null)
     }
 
-    /** `54 06` 남은 파일 개수 응답 */
+    /** `54 06` 남은 파일 개수 응답 (촬영 버튼을 누르면 이 값이 1 늘어난다) */
     fun parseFileCount(data: ByteArray): Int? {
         if (data.size < 3) return null
         if ((data[0].toInt() and 0xFF) != CMD) return null
         if ((data[1].toInt() and 0xFF) != SUB_FILE_COUNT) return null
         return data[2].toInt() and 0xFF
+    }
+
+    /** 나머지 `54 xx` 알림을 사람이 읽을 문장으로 (진단용, 모르면 null). */
+    fun describeAux(data: ByteArray): String? {
+        if (data.size < 2) return null
+        if ((data[0].toInt() and 0xFF) != CMD) return null
+        val sub = data[1].toInt() and 0xFF
+        val value = if (data.size > 2) data[2].toInt() and 0xFF else -1
+        return when (sub) {
+            0x12 -> "Wi-Fi 상태 알림 (0x12, 값 $value)"
+            0x13 -> "Wi-Fi 켜기/끄기 응답 (0x13, 값 $value)"
+            SUB_SSID, SUB_PASSWORD -> null
+            else -> "안경 상태 알림 (54 %02X, 값 %d)".format(sub, value)
+        }
     }
 }

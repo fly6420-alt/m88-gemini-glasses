@@ -30,49 +30,109 @@ class GlassesFtp private constructor(
         private const val TAG = "GlassesFtp"
 
         /**
-         * 안경이 IP 를 알려 오지 않을 때를 대비한 마지막 수단.
-         * 휴대폰이 방금 연 핫스팟(192.168.x.0/24) 안에서 FTP(21)가 열린 호스트를 찾는다.
-         * 우리가 만든 임시망 안에서만, .2~.12 만 순서대로 확인한다.
+         * 안경이 IP 를 알려 오지 않거나 알려 준 IP 가 쓸 수 없을 때의 마지막 수단.
+         *
+         * 휴대폰이 방금 연 핫스팟(예: 192.168.48.1/24) 은 안경 한 대만 붙어 있는 우리망이다.
+         * 그래서 .2~.254 를 여러 개씩 동시에 접속해 FTP(21) 인사를 `220` 으로 돌려주는 호스트를 찾는다.
+         * (한 번에 하나씩 250ms 로 훑으면 1분이 넘게 걸려 실제로는 못 찾던 것을 병렬로 바꿨다)
          */
-        fun findGlassesHost(timeoutMs: Int = 250): String? {
+        fun findGlassesHost(timeoutMs: Int = 220, poolSize: Int = 48): String? {
             val prefixes = ownHotspotPrefixes()
+            if (prefixes.isEmpty()) return null
+            val candidates = ArrayList<String>()
             for (prefix in prefixes) {
-                for (host in 2..12) {
-                    val ip = "$prefix.$host"
-                    try {
-                        Socket().use { socket ->
-                            socket.connect(InetSocketAddress(ip, 21), timeoutMs)
-                            socket.soTimeout = 800
-                            val greeting = socket.getInputStream()
-                                .bufferedReader(Charsets.UTF_8).readLine()
-                            if (greeting != null && greeting.startsWith("220")) {
-                                Log.d(TAG, "FTP 호스트 발견: $ip")
-                                return ip
+                for (host in 2..254) candidates.add("$prefix.$host")
+            }
+            val found = java.util.concurrent.atomic.AtomicReference<String?>(null)
+            val pool = java.util.concurrent.Executors.newFixedThreadPool(poolSize)
+            val remaining = java.util.concurrent.atomic.AtomicInteger(candidates.size)
+            try {
+                for (ip in candidates) {
+                    pool.execute {
+                        try {
+                            if (found.get() == null && probeFtp(ip, timeoutMs)) {
+                                found.compareAndSet(null, ip)
                             }
+                        } finally {
+                            remaining.decrementAndGet()
                         }
-                    } catch (e: Exception) {
-                        // 닫혀 있거나 안경이 아님 — 다음 주소로
                     }
                 }
+                // 가장 빠른 응답을 먼저 받기 위해 조금씩 기다린다 (전체 .2~.254 / 48개 동시 ≈ 2~4초).
+                val deadline = System.currentTimeMillis() + 12_000L
+                while (System.currentTimeMillis() < deadline && found.get() == null) {
+                    if (remaining.get() <= 0) break
+                    Thread.sleep(50L)
+                }
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+            } finally {
+                pool.shutdownNow()
             }
-            return null
+            val host = found.get()
+            if (host != null) Log.d(TAG, "FTP 호스트 발견: $host") else Log.d(TAG, "FTP 호스트를 찾지 못했습니다")
+            return host
         }
 
-        /** 휴대폰이 가진 192.168.x 형태의 사설 주소 앞 세 자리 */
-        private fun ownHotspotPrefixes(): List<String> {
-            val out = LinkedHashSet<String>()
-            runCatching {
+        /** 그 주소가 안경 FTP 서버인지 (220 인사 확인) */
+        private fun probeFtp(ip: String, timeoutMs: Int): Boolean {
+            return try {
+                Socket().use { socket ->
+                    socket.connect(InetSocketAddress(ip, 21), timeoutMs)
+                    socket.soTimeout = 700
+                    val greeting = socket.getInputStream()
+                        .bufferedReader(Charsets.UTF_8).readLine()
+                    greeting != null && greeting.startsWith("220")
+                }
+            } catch (e: Exception) {
+                false
+            }
+        }
+
+        /** 이 주소가 휴대폰 자신의 것인지 (핫스팟 게이트웨이 IP 를 안경 IP 로 착각하지 않게) */
+        fun isOwnAddress(ip: String): Boolean {
+            return runCatching {
                 for (nif in java.net.NetworkInterface.getNetworkInterfaces()) {
                     if (!nif.isUp) continue
                     for (addr in nif.inetAddresses) {
+                        if (addr.hostAddress == ip) return true
+                    }
+                }
+                false
+            }.getOrDefault(false)
+        }
+
+        /**
+         * 휴대폰이 가진 사설 주소 앞 세 자리. 핫스팟(ap·wlan) 인터페이스를 먼저 둔다.
+         * (모바일 데이터 10.x/172.x 대역을 먼저 훑으면 엉뚱한 호스트를 찾을 수 있다)
+         */
+        private fun ownHotspotPrefixes(): List<String> {
+            val hotspot = LinkedHashSet<String>()
+            val others = LinkedHashSet<String>()
+            runCatching {
+                for (nif in java.net.NetworkInterface.getNetworkInterfaces()) {
+                    if (!nif.isUp || nif.isLoopback) continue
+                    val name = nif.name.lowercase(Locale.US)
+                    if (name.startsWith("rmnet") || name.startsWith("ccmni")) continue
+                    for (addr in nif.inetAddresses) {
                         val host = addr.hostAddress ?: continue
-                        if (host.startsWith("192.168.")) {
-                            out.add(host.substringBeforeLast('.'))
+                        if (!(host.startsWith("192.168.") || host.startsWith("10.") ||
+                                host.startsWith("172."))
+                        ) {
+                            continue
+                        }
+                        val prefix = host.substringBeforeLast('.')
+                        if (name.contains("ap") || name.contains("wlan") || name.contains("wifi") ||
+                            name.contains("p2p") || name.contains("softap")
+                        ) {
+                            hotspot.add(prefix)
+                        } else {
+                            others.add(prefix)
                         }
                     }
                 }
             }
-            return out.toList()
+            return (hotspot + others).toList()
         }
 
         fun open(

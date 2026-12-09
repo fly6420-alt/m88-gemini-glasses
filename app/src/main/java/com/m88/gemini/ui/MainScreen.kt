@@ -792,6 +792,44 @@ fun MainScreen(viewModel: MainViewModel) {
 
             Spacer(Modifier.height(10.dp))
 
+            // ---------------------------------------------------------- 에코(자기 목소리) 방지
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surface,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            text = "🔇 AI 말할 때 마이크 자동 차단 (에코 방지)",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = if (state.echoGuard) {
+                                "AI 가 안경 스피커로 말하는 동안과 끝난 직후 0.5초는 마이크를 막아, AI 목소리가 " +
+                                    "'내 말' 로 다시 들어가지 않습니다. (AI 를 말로 끊으려면 이 스위치를 끄세요)"
+                            } else {
+                                "꺼져 있으면 AI 목소리를 마이크가 다시 들어 '나' 의 말로 인식할 수 있습니다. " +
+                                    "말로 AI 를 끊고 싶으면 끄세요."
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Switch(
+                        checked = state.echoGuard,
+                        onCheckedChange = { viewModel.setEchoGuard(it) }
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(10.dp))
+
             // ---------------------------------------------------------- 안경 촬영 → 자동 설명 (BK7258 기본 경로)
             AutoPhotoCard(
                 state = state,
@@ -1236,11 +1274,13 @@ private fun StatusCard(
                     state.session != SessionState.LIVE -> "꺼짐"
                     state.engine == EngineMode.REST -> if (state.listening) "듣는 중" else "대기"
                     state.micMuted -> "음소거"
+                    state.micGated -> "🔇 AI 말하는 중 · 잠시 쉼"
                     state.vadSpeaking -> "말하는 중…"
                     state.thinking -> "생각하는 중…"
                     else -> "듣고 있음"
                 },
                 dotColor = when {
+                    state.micGated -> Color(0xFFF9A825)
                     state.vadSpeaking -> Color(0xFF1E88E5)
                     state.session == SessionState.LIVE && !state.micMuted -> Color(0xFF2E7D32)
                     else -> Color(0xFF9E9E9E)

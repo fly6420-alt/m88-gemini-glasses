@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -82,6 +83,8 @@ data class UiState(
     val useBluetooth: Boolean = true,
     /** 안경 마이크(통화모드) 사용. 끄면 폰 마이크 + 안경 스피커(미디어) 로 동작해 안경 촬영 버튼을 쓸 수 있다. */
     val glassesMic: Boolean = false,
+    /** AI(또는 TTS)가 말하는 동안 마이크 입력을 잠시 막아 에코(자기 목소리 다시 듣기)를 막는다. 기본 켜짐. */
+    val echoGuard: Boolean = true,
     val engine: EngineMode = EngineMode.LIVE,
     val answerLength: AnswerLength = AnswerLength.NORMAL,
     val voiceName: String = "Aoede",
@@ -128,6 +131,8 @@ data class UiState(
     val vadSpeaking: Boolean = false,
     val vadLevel: Float = 0f,
     val micMuted: Boolean = false,
+    /** 에코 방지로 마이크가 잠시 닫혀 있는지 (화면 표시용) */
+    val micGated: Boolean = false,
     val usingTts: Boolean,
     val foregroundService: Boolean = false,
     // BLE
@@ -156,6 +161,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         private const val KEY_REST_MODEL = "rest_model"
         private const val KEY_BLUETOOTH = "use_bluetooth"
         private const val KEY_GLASSES_MIC = "glasses_mic"
+        private const val KEY_ECHO_GUARD = "echo_guard"
         private const val KEY_AUTO_PHOTO = "auto_photo"
         private const val KEY_AUTO_IMPORT = "auto_import_photos"
         private const val KEY_IMPORTED_FILES = "imported_glasses_files"
@@ -195,6 +201,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
         /** 이 말이 들리면 재생을 멈춘다. */
         private val STOP_PHRASES = listOf("그만", "멈춰", "멈춤", "조용히", "스톱", "스탑")
+
+        /**
+         * AI 목소리가 끝난 뒤에도 마이크를 더 막는 시간(꼬리 지연).
+         * 안경 블루투스(A2DP) 소리는 150~300ms 늦게 들리므로 500ms 를 둔다.
+         */
+        private const val ECHO_COOLDOWN_MS = 500L
+
+        /** 에코 방지 게이트를 확인하는 주기 */
+        private const val ECHO_POLL_MS = 100L
 
         /** 음성 촬영 트리거가 반응하는 말. */
         private val CAPTURE_PHRASES = listOf("찍어", "찍을게", "찍어줘", "지금 보고 있는", "이거 봐")
@@ -289,6 +304,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     @Volatile
     private var suppressPlayback = false
 
+    /**
+     * 에코 방지 게이트가 닫혀 있는지 (마이크 소리를 버리는 중).
+     * Gemini 수신 스레드에서도 읽으므로 @Volatile 로 둔다.
+     */
+    @Volatile
+    private var echoGateHeld = false
+
+    /** TTS 를 읽는 동안 잠시 꺼 둔 호출어 대기를 발화가 끝나면 다시 켜기 위한 표시 */
+    private var wakePausedForTts = false
+
     /** 음성 촬영 트리거가 연속으로 발생하지 않도록 마지막 시각을 기억한다. */
     private var lastVoiceTriggerAt = 0L
 
@@ -332,6 +357,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             restModel = prefs.getString(KEY_REST_MODEL, "").orEmpty().ifBlank { "gemini-2.5-flash" },
             useBluetooth = prefs.getBoolean(KEY_BLUETOOTH, true),
             glassesMic = prefs.getBoolean(KEY_GLASSES_MIC, false),
+            echoGuard = prefs.getBoolean(KEY_ECHO_GUARD, true),
             engine = runCatching {
                 EngineMode.valueOf(
                     prefs.getString(KEY_ENGINE, EngineMode.LIVE.name).orEmpty()
@@ -380,14 +406,35 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         tts.setListener(object : TtsSpeaker.Listener {
             override fun onTtsStart() {
                 state = state.copy(usingTts = true)
+                // TTS 소리를 호출어 인식기(또는 REST 인식기)가 듣고 '자비스'로 착각하지 않게 잠시 멈춘다.
+                if (state.session == SessionState.IDLE) {
+                    if (state.wakeWordEnabled && wakeListening) wakePausedForTts = true
+                    stopWakeListening()
+                } else if (state.engine == EngineMode.REST) {
+                    speechInput?.stop()
+                }
             }
 
             override fun onTtsDone() {
                 state = state.copy(usingTts = false)
                 if (state.session == SessionState.LIVE && state.engine == EngineMode.REST) {
-                    resumeRestListening()
+                    // TTS 꼬리 소리까지 끝난 뒤에 다시 듣는다.
+                    mainHandler.postDelayed({
+                        if (state.session == SessionState.LIVE && state.engine == EngineMode.REST && !tts.isSpeaking) {
+                            resumeRestListening()
+                        }
+                    }, 400L)
                 } else if (state.session != SessionState.LIVE) {
                     endStandbyRoute()
+                    if (wakePausedForTts) {
+                        wakePausedForTts = false
+                        // 발화가 끝난 뒤 400ms — TTS 마지막 소리가 마이크로 들어오지 않게.
+                        mainHandler.postDelayed({
+                            if (state.session == SessionState.IDLE && state.wakeWordEnabled && !tts.isSpeaking) {
+                                startWakeListening()
+                            }
+                        }, 400L)
+                    }
                 }
             }
 
@@ -409,6 +456,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 keepWakeListening()
                 pushStatus()
                 delay(3_000)
+            }
+        }
+
+        // 에코 방지: AI 목소리가 나가는 동안 마이크를 계속 닫아 둔다 (100ms 마다 확인).
+        viewModelScope.launch {
+            while (true) {
+                updateEchoGate()
+                delay(ECHO_POLL_MS)
             }
         }
     }
@@ -455,6 +510,30 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
         )
         reconfigureIfLive()
+    }
+
+    /**
+     * 🔇 AI 말할 때 마이크 자동 차단 (에코 방지) 켜기/끄기.
+     * 켜 두면 AI 목소리가 안경 스피커로 나가는 동안과 끝난 직후 0.5초는 마이크를 막아,
+     * AI 가 한 말이 '나' 의 말로 다시 들어가지 않는다.
+     */
+    fun setEchoGuard(enabled: Boolean) {
+        if (state.echoGuard == enabled) return
+        state = state.copy(echoGuard = enabled)
+        prefs.edit().putBoolean(KEY_ECHO_GUARD, enabled).apply()
+        if (!enabled) {
+            recorder?.releaseEchoGate()
+            echoGateHeld = false
+            state = state.copy(micGated = false)
+        }
+        appendLog(
+            "시스템",
+            if (enabled) {
+                "🔇 AI 가 말하는 동안 마이크를 자동으로 막습니다. AI 목소리가 '내 말' 로 다시 들어가지 않습니다."
+            } else {
+                "🔇 에코 방지를 껐습니다. AI 가 말하는 중에도 말로 끊을 수 있지만, AI 목소리가 내 말로 인식될 수 있습니다."
+            }
+        )
     }
 
     fun setAnswerLength(length: AnswerLength) {
@@ -792,27 +871,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             override fun onGlassesButton(label: String, hex: String) {
                 mainHandler.post {
                     appendLog("안경", "🕶️ 안경 버튼/촬영 신호를 받았습니다: $label ($hex)")
-                    val isShutter = label.contains("촬영") || label.contains("셔터")
-                    if (isShutter && state.autoImportPhotos && bleClient.isM88Pro()) {
-                        // 안경이 사진을 저장했을 것이므로 바로 Wi-Fi 준비를 시작한다 (대기 없음).
-                        appendLog("시스템", "🕶️ 사진을 안경에서 바로 가져옵니다…")
-                        importGlassesPhotos(auto = true)
-                    }
-                    if (state.autoPhoto) {
-                        if (photoWatcher == null) startPhotoWatcher()
-                        photoWatcher?.expectPhotoSoon(30_000L)
-                        appendLog(
-                            "시스템",
-                            if (state.session == SessionState.LIVE) {
-                                "사진이 갤러리에 들어오면 바로 설명해 드립니다."
-                            } else {
-                                "사진이 갤러리에 들어오면 알려 드립니다. 대화를 시작하면 바로 설명합니다."
-                            }
-                        )
-                    } else {
-                        appendLog("안내", "'사진 자동 설명'이 꺼져 있습니다. 켜 두면 안경 사진을 바로 설명합니다.")
-                    }
+                    // 촬영(셔터) 신호, 또는 해석하지 못해 '버튼일 수 있음' 으로 잡힌 신호.
+                    val isShutter = label.contains("촬영") || label.contains("셔터") ||
+                        label.contains("버튼일 수 있음")
+                    if (isShutter) handleShutterSignal("$label ($hex)")
+                    expectGlassesPhoto()
                 }
+            }
+
+            override fun onPhotoCount(count: Int) {
+                mainHandler.post { onPhotoCountReported(count) }
             }
 
             override fun onWifiState(wifiState: Int, ip: String?) {
@@ -863,6 +931,79 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 mainHandler.post { appendLog(tag, text) }
             }
         }
+    }
+
+    /** 마지막으로 안경이 알려 준 사진 개수 (`54 06`). 늘어나면 방금 촬영된 것이다. */
+    private var lastPhotoCount = -1
+
+    /**
+     * 안경이 `54 06 <n>` 으로 알려 주는 사진 개수.
+     *
+     * 실물 M88Pro(펌웨어 0039003DV140) 로그로 확인한 사실:
+     *  - 연결 직후 `54 06 28` = 40장 (기존 사진)
+     *  - 촬영 버튼을 누르면 `54 06 29`, `54 06 2a` 처럼 **개수가 1씩 늘어난다** (06 02 버튼 이벤트는 오지 않는다)
+     * 그래서 처음 받은 값은 기준값으로만 저장하고, 값이 **늘어날 때** 촬영으로 본다.
+     * (우리가 `54 07` 을 보낸 뒤 개수가 줄거나 0 이 되는 것은 기준값 갱신만 한다)
+     */
+    private fun onPhotoCountReported(count: Int) {
+        val previous = lastPhotoCount
+        lastPhotoCount = count
+        if (previous < 0) {
+            appendLog("안경", "안경에 저장된 사진 ${count}장 (기준값)")
+            return
+        }
+        if (count > previous) {
+            appendLog("안경", "📸 안경 촬영 버튼으로 사진이 찍혔습니다 (사진 ${previous}장 → ${count}장).")
+            handleShutterSignal("사진 수 ${previous}→${count}")
+            return
+        }
+        if (count != previous) {
+            appendLog("안경", "안경 사진 수 ${previous}장 → ${count}장")
+        }
+    }
+
+    /** 촬영 신호 하나로 안경 사진 가져오기(+설명)를 시작한다. */
+    private fun handleShutterSignal(source: String) {
+        if (state.glassesMic) {
+            appendLog(
+                "안내",
+                "안경 마이크(통화모드)를 켜 두면 안경이 '통화 중' 으로 잡혀 본체 촬영 버튼이 " +
+                    "잠길 수 있습니다. '🕶️ 안경 마이크 사용' 을 끄면 대화 중에도 버튼이 눌립니다."
+            )
+        }
+        when {
+            !bleClient.isM88Pro() -> appendLog(
+                "안내",
+                "이 안경은 Wi-Fi 사진 전송(M88Pro) 방식이 아니라 안경에서 직접 가져올 수 없습니다. " +
+                    "사진이 갤러리에 들어오면 바로 설명합니다."
+            )
+
+            !state.autoImportPhotos -> appendLog(
+                "안내",
+                "'안경 사진 바로 가져오기' 가 꺼져 있어 사진을 자동으로 가져오지 않습니다. " +
+                    "켜 두면 버튼 한 번에 사진을 가져와 설명합니다."
+            )
+
+            else -> {
+                appendLog("시스템", "🕶️ 사진을 안경에서 바로 가져옵니다… ($source)")
+                importGlassesPhotos(auto = true)
+            }
+        }
+    }
+
+    /** 안경 사진이 갤러리로 들어오기를 기다리는 안내 (가져오기가 실패해도 설명 흐름을 살린다). */
+    private fun expectGlassesPhoto() {
+        if (!state.autoPhoto) {
+            appendLog("안내", "'사진 자동 설명'이 꺼져 있습니다. 켜 두면 안경 사진을 바로 설명합니다.")
+            return
+        }
+        if (photoWatcher == null) startPhotoWatcher()
+        photoWatcher?.expectPhotoSoon(30_000L)
+        appendLog(
+            "시스템",
+            if (state.session == SessionState.LIVE) "사진이 준비되면 바로 설명해 드립니다."
+            else "사진이 준비되면 대화를 시작하지 않아도 바로 설명해 드립니다."
+        )
     }
 
     fun refreshBlePermission() {
@@ -1165,6 +1306,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (state.session != SessionState.IDLE) return
         if (!hasRecordPermission()) return
         if (wakeListening) return
+        // TTS 가 읽는 중에는 호출어 인식기를 켜지 않는다 (TTS 소리를 '자비스' 로 알아듣지 않게).
+        if (tts.isSpeaking || state.usingTts) return
         val input = wakeInput ?: SpeechInput(getApplication()).also { wakeInput = it }
         if (!input.isAvailable()) {
             state = state.copy(
@@ -1227,6 +1370,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (!state.wakeWordEnabled) return
         if (state.session != SessionState.IDLE) return
         if (!hasRecordPermission()) return
+        // 대기 중 사진 설명(TTS)을 읽는 동안은 호출어를 켜지 않는다.
+        if (tts.isSpeaking || state.usingTts) return
 
         if (!wakeListening) {
             startWakeListening()
@@ -1371,6 +1516,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             var resultText = ""
             var success = false
+            var downloadedCount = 0
             try {
                 step("휴대폰 임시 핫스팟을 엽니다…")
                 val hotspotResult = withContext(Dispatchers.IO) { hotspot.start() }
@@ -1382,10 +1528,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 step("핫스팟 열림 (${credentials.ssid})")
 
                 step("안경에 Wi-Fi 정보를 보냅니다…")
+                // SSID·비밀번호는 한 글자씩 나눈 여러 프레임이다. BLE 는 한 번에 하나만 처리하므로
+                // 프레임 사이를 넉넉히(200ms) 띄워 **비밀번호 프레임이 묻히지 않게** 한다.
                 bleClient.sendM88Commands(
                     M88Wifi.credentialFrames(credentials.ssid, credentials.passphrase),
                     withResponse = true,
-                    gapMs = 120L
+                    gapMs = 200L
                 )
                 bleClient.sendM88Commands(
                     listOf(M88Wifi.buildWifiSwitch(true) to "안경 Wi-Fi 켜기"),
@@ -1393,17 +1541,26 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 )
 
                 step("안경이 접속하기를 기다립니다…")
-                var ip = awaitWifiIp(25_000L)
-                if (ip == null) {
-                    step("아직 IP 보고가 없어 다시 시도합니다…")
+                // "" 는 "안경이 응답은 했지만 쓸 수 있는 주소가 없다" 는 뜻이다.
+                var reported = awaitWifiIp(20_000L)
+                var ip: String? = reported?.ifBlank { null }
+                if (reported == null) {
+                    step("IP 보고가 없어 SSID·비밀번호를 다시 보냅니다…")
+                    // Wi-Fi 켜기만 다시 보내면 안경이 접속 정보를 잊은 경우 실패한다 — 자격증명부터 다시.
+                    bleClient.sendM88Commands(
+                        M88Wifi.credentialFrames(credentials.ssid, credentials.passphrase),
+                        withResponse = true,
+                        gapMs = 200L
+                    )
                     bleClient.sendM88Commands(
                         listOf(M88Wifi.buildWifiSwitch(true) to "안경 Wi-Fi 다시 켜기"),
                         withResponse = true
                     )
-                    ip = awaitWifiIp(15_000L)
+                    reported = awaitWifiIp(15_000L)
+                    ip = reported?.ifBlank { null }
                 }
                 if (ip == null) {
-                    step("안경 IP 보고가 없어 핫스팟 안에서 직접 찾아봅니다…")
+                    step("핫스팟 안에서 안경 FTP를 찾습니다…")
                     ip = withContext(Dispatchers.IO) { GlassesFtp.findGlassesHost() }
                 }
                 if (ip == null) {
@@ -1415,15 +1572,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 step("안경 접속됨 (IP $ip)")
 
                 step("안경 사진 목록을 받는 중…")
+                // 방금 찍은 사진만 필요하므로 자동 가져오기는 최신 3장, 직접 가져오기는 최신 10장까지.
+                val limit = if (auto) 3 else 10
                 val downloaded = try {
-                    withContext(Dispatchers.IO) { fetchNewPhotos(ip) }
+                    withContext(Dispatchers.IO) { fetchNewPhotos(ip, limit) }
                 } catch (e: Exception) {
                     // IP 는 받았는데 FTP 가 거부된 경우, 핫스팟 안에서 한 번 더 찾아 본다.
-                    step("FTP 접속 실패 — 주소를 다시 찾아봅니다…")
+                    step("FTP 접속 실패 — 안경 주소를 다시 찾아봅니다…")
                     val retryHost = withContext(Dispatchers.IO) { GlassesFtp.findGlassesHost() }
-                    if (retryHost != null && retryHost != ip) {
+                    if (retryHost != null) {
                         ip = retryHost
-                        withContext(Dispatchers.IO) { fetchNewPhotos(ip) }
+                        withContext(Dispatchers.IO) { fetchNewPhotos(ip, limit) }
                     } else {
                         throw e
                     }
@@ -1435,21 +1594,34 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     return@launch
                 }
 
+                downloadedCount = downloaded.size
                 step("사진 ${downloaded.size}장을 갤러리에 저장했습니다.")
                 appendLog("시스템", "📥 안경 사진 ${downloaded.size}장을 갤러리(DCIM/M88글래스)에 저장했습니다.")
                 success = true
                 resultText = "사진 ${downloaded.size}장 저장 완료"
 
-                val newest = downloaded.firstOrNull()
+                // fetchNewPhotos 는 오래된 것부터 받으므로, 가장 최근 사진은 마지막 항목이다.
+                val newest = downloaded.lastOrNull()
                 if (newest != null) {
+                    // 갤러리 감시가 같은 사진을 또 설명하지 않게 잠깐 잠근다.
+                    lastAutoPhotoAt = System.currentTimeMillis()
                     if (state.session == SessionState.LIVE) {
-                        sendPhoto(newest, GLASSES_PHOTO_PROMPT)
+                        if (state.engine == EngineMode.REST) {
+                            askRestWithPhoto(newest, AUTO_PHOTO_PROMPT)
+                        } else {
+                            sendPhoto(newest, GLASSES_PHOTO_PROMPT)
+                        }
+                    } else if (state.apiKey.trim().isNotEmpty()) {
+                        // 대화를 켜지 않아도 바로 설명한다 (TTS 로 읽어 준다).
+                        lastPendingPhotoUri = null
+                        appendLog("시스템", "📷 대기 중이지만 방금 찍은 사진을 바로 설명합니다.")
+                        analyzePhotoInStandby(newest)
                     } else {
                         lastPendingPhotoUri = newest
                         lastPendingPhotoAt = System.currentTimeMillis()
                         appendLog(
-                            "시스템",
-                            "대화를 시작하면 방금 가져온 사진을 바로 설명합니다."
+                            "안내",
+                            "설명을 들으려면 설정에서 Gemini API 키를 넣어 주세요. '대화 시작' 을 누르면 이 사진을 설명합니다."
                         )
                     }
                 }
@@ -1458,14 +1630,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 appendLog("오류", resultText)
             } finally {
                 runCatching {
-                    bleClient.sendM88Commands(
-                        listOf(
-                            M88Wifi.buildDownloadDone() to "다운로드 완료 알림",
-                            M88Wifi.buildWifiSwitch(false) to "안경 Wi-Fi 끄기"
-                        ),
-                        withResponse = false,
-                        gapMs = 120L
-                    )
+                    // `54 07`(다운로드 완료)은 **사진을 실제로 받았을 때만** 보낸다.
+                    // 안 받았는데 보내면 안경이 사진을 '전송됨' 으로 정리해 버릴 수 있다.
+                    val doneFrames = ArrayList<Pair<ByteArray, String>>()
+                    if (success && downloadedCount > 0) {
+                        doneFrames.add(M88Wifi.buildDownloadDone() to "다운로드 완료 알림")
+                    }
+                    doneFrames.add(M88Wifi.buildWifiSwitch(false) to "안경 Wi-Fi 끄기")
+                    bleClient.sendM88Commands(doneFrames, withResponse = false, gapMs = 120L)
                 }
                 withContext(Dispatchers.IO) { runCatching { hotspot.stop() } }
                 wifiIpWaiter = null
@@ -1495,20 +1667,29 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 안경 Wi-Fi 상태 알림 처리 */
     private fun onWifiReported(wifiState: Int, ip: String?) {
-        // 가져오기 중일 때만 기록해 로그를 채우지 않는다 (평소에도 알림이 올 수 있다).
+        // 실물 로그에서 안경이 `54 04 01 c0a83001`(192.168.48.1 = 휴대폰 핫스팟 주소)을 보고했다.
+        // 휴대폰 자신의 주소는 안경 주소가 아니므로, 그 값으로는 FTP 를 시도하지 않고 직접 찾는다.
+        val usable = ip != null && !GlassesFtp.isOwnAddress(ip)
         if (state.photoImporting || ip != null) {
             appendLog(
                 "안경",
-                if (ip != null) "안경 Wi-Fi 접속됨 · 내부 IP $ip" else "안경 Wi-Fi 상태 $wifiState"
+                when {
+                    ip == null -> "안경 Wi-Fi 상태 $wifiState"
+                    usable -> "안경 Wi-Fi 접속됨 · 안경 IP $ip"
+                    else -> "안경 Wi-Fi 상태 $wifiState · 보고된 $ip 는 휴대폰 주소라 안경 주소를 직접 찾습니다"
+                }
             )
         }
-        if (ip != null) {
+        if (usable) {
             wifiIpWaiter?.complete(ip)
+        } else if (ip != null) {
+            // 보고는 왔지만 주소를 믿을 수 없다 — "" 로 알려 바로 주소 찾기로 넘어가게 한다.
+            wifiIpWaiter?.complete("")
         }
     }
 
     /** FTP 로 안경의 새 사진만 받아 갤러리에 저장하고, 저장된 Uri 목록을 돌려준다. */
-    private fun fetchNewPhotos(ip: String): List<Uri> {
+    private fun fetchNewPhotos(ip: String, limit: Int = 3): List<Uri> {
         val imported = prefs.getStringSet(KEY_IMPORTED_FILES, emptySet()).orEmpty().toMutableSet()
         val ftp = GlassesFtp.open(
             host = ip,
@@ -1532,7 +1713,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 targets = files
                     .filterNot { imported.contains("${it.name}:${it.size}") }
-                    .take(12)
+                    // 안경에 사진이 40장 있어도 한 번에 다 받지 않는다 — 가장 최근 것부터 [limit]장만.
+                    .take(limit)
                     .reversed()
                 if (targets.isNotEmpty()) break
                 attempt += 1
@@ -1540,7 +1722,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     runCatching { Thread.sleep(400L) }
                 }
             }
-            if (targets.isEmpty()) return emptyList()
+            if (targets.isEmpty()) {
+                Log.d("GlassesPhoto", "안경에 새로 받을 사진이 없습니다 (FTP 목록 ${'$'}attempt 회 확인)")
+                return emptyList()
+            }
+            Log.d("GlassesPhoto", "받을 사진 ${'$'}{targets.size}장: " + targets.joinToString { it.name })
 
             for (file in targets) {
                 val bytes = ftp.downloadToBytes(file.name)
@@ -1548,6 +1734,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 if (uri != null) {
                     saved.add(uri)
                     imported.add("${file.name}:${file.size}")
+                } else {
+                    Log.w("GlassesPhoto", "갤러리 저장 실패: ${file.name} (${bytes.size}바이트)")
                 }
             }
             if (imported.size > 500) {
@@ -1641,6 +1829,35 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         lastStatusPushed = text
         SessionBridge.statusText = text
         AssistantService.updateStatus(getApplication(), text)
+    }
+
+    // ---------------------------------------------------------------- 에코 방지
+
+    /**
+     * AI 목소리가 안경 스피커로 나가는 동안 마이크 입력을 막는다.
+     *
+     *  - 재생(PcmPlayer) 이 실제로 소리를 내고 있거나 TTS 가 읽는 중이면 게이트를 닫고,
+     *    마지막 소리 뒤 [ECHO_COOLDOWN_MS] 만큼 더 닫아 둔다 (블루투스 A2DP 지연 대비).
+     *  - 닫혀 있는 동안 [PcmRecorder] 는 마이크 소리 대신 무음을 보내고 VAD 를 리셋한다.
+     */
+    private fun updateEchoGate() {
+        val rec = recorder
+        if (rec == null) {
+            echoGateHeld = false
+            if (state.micGated) state = state.copy(micGated = false)
+            return
+        }
+        if (!state.echoGuard) {
+            rec.releaseEchoGate()
+            echoGateHeld = false
+            if (state.micGated) state = state.copy(micGated = false)
+            return
+        }
+        val aiTalking = player?.audible == true || tts.isSpeaking
+        if (aiTalking) rec.holdEchoGate(ECHO_COOLDOWN_MS)
+        val gated = rec.isGated
+        echoGateHeld = gated
+        if (gated != state.micGated) state = state.copy(micGated = gated)
     }
 
     // ---------------------------------------------------------------- 세션
@@ -1755,8 +1972,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
             override fun onInputTranscript(text: String) {
                 if (!current()) return
+                // 에코 방지 중(또는 끝난 직후)에 돌아온 말은 AI 목소리이므로 '나' 의 말로 남기지 않는다.
+                if (echoGateHeld) return
                 mainHandler.post {
                     if (!current()) return@post
+                    if (echoGateHeld) return@post
                     appendPartialOnMain("나", text)
                     handleVoiceCommands(text)
                 }
@@ -1823,7 +2043,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     state = state.copy(vadSpeaking = false, vadLevel = 0f)
                     finishAllPartialsOnMain()
                 }
-            }
+            },
+            // 폰 마이크 모드에서는 MIC 만 쓴다 — 안경이 '통화 중' 으로 잡히면 촬영 버튼이 잠긴다.
+            useVoiceCommunicationSource = state.glassesMic
         )
         if (!newRecorder.start()) {
             appendLog("오류", "마이크를 열지 못했습니다.")
@@ -1833,6 +2055,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         recorder = newRecorder
         state = state.copy(session = SessionState.LIVE, micMuted = false)
         appendLog("시스템", "대화를 시작합니다. 안경에 대고 말해 보세요.")
+        if (!state.glassesMic && state.useBluetooth) {
+            appendLog(
+                "안경",
+                "폰 마이크 + 안경 스피커(미디어) 모드입니다. 안경은 통화 중이 아니므로 대화 중에도 " +
+                    "본체 촬영 버튼을 쓸 수 있습니다."
+            )
+        }
         if (state.autoPhoto) startPhotoWatcher()
         analyzePendingPhotoSoon()
     }
@@ -1849,12 +2078,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         stopPhotoWatcher()
         stopRestListening()
         tts.stop()
+        echoGateHeld = false
+        wakePausedForTts = false
         state = state.copy(
             session = finalState,
             listening = false,
             thinking = false,
             vadSpeaking = false,
             micMuted = false,
+            micGated = false,
             usingTts = false,
             foregroundService = false
         )
@@ -2296,7 +2528,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private fun handleGlassesPhoto(jpeg: ByteArray) {
         val liveClient = client
         if (liveClient == null || state.session != SessionState.LIVE) {
-            appendLog("안내", "안경 사진을 받았지만 대화가 꺼져 있습니다. 대화를 시작한 뒤 다시 눌러 주세요.")
+            // 대화가 꺼져 있어도 받은 사진은 버리지 않고 바로 설명한다.
+            appendLog("안경", "안경으로 찍은 사진(${jpeg.size / 1024}KB)을 받았습니다.")
+            explainJpegInStandby(jpeg)
             return
         }
         val pending = pendingToolCall
@@ -2377,6 +2611,35 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             sendLatestToLive(photo.uri, SELF_CAPTURE_PROMPT)
         } else {
             askRestWithPhoto(photo.uri, MANUAL_PHOTO_PROMPT)
+        }
+    }
+
+    /** 대기(대화 꺼짐) 상태에서 받은 사진 바이트를 바로 설명한다. */
+    private fun explainJpegInStandby(jpeg: ByteArray) {
+        val apiKey = state.apiKey.trim()
+        if (apiKey.isEmpty()) {
+            appendLog("안내", "설명을 들으려면 설정에서 Gemini API 키를 넣어 주세요.")
+            return
+        }
+        state = state.copy(thinking = true)
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                GeminiRestClient.generate(
+                    apiKey = apiKey,
+                    model = state.restModel,
+                    systemInstruction = buildSystemInstruction(),
+                    prompt = AUTO_PHOTO_PROMPT,
+                    jpeg = jpeg,
+                    maxOutputTokens = state.answerLength.maxTokens
+                )
+            }
+            state = state.copy(thinking = false)
+            result.onSuccess { reply ->
+                appendLog("제미나이", reply.text, replayable = true)
+                speakInStandby(reply.text)
+            }.onFailure { error ->
+                appendLog("오류", error.message ?: "사진 설명을 받지 못했습니다.")
+            }
         }
     }
 

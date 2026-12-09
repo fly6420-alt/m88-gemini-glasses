@@ -3,6 +3,7 @@ package com.m88.gemini.audio
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.os.SystemClock
 import android.util.Log
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -55,6 +56,21 @@ class PcmPlayer(private val useMediaUsage: Boolean = false) {
     /** 재생 큐에 남은 소리가 있는지 */
     val pending: Boolean get() = running && queue.isNotEmpty()
 
+    /**
+     * 다음 조각이 실제로 들리기를 기대하는 시각.
+     * AudioTrack.write 는 버퍼가 차야 막히므로, 첫 조각들은 한꺼번에 버퍼에 쌓인다(≈ 버퍼 길이만큼 앞섬).
+     * 그래서 "지금까지 써 넣은 소리의 끝" 은 이 값으로 근사할 수 있다.
+     */
+    @Volatile
+    private var audibleUntilMs = 0L
+
+    /**
+     * 지금 스피커(안경)로 AI 목소리가 나가고 있는지.
+     * 에코 방지 게이트가 "AI 가 말하는 동안" 을 판단하는 기준이다.
+     */
+    val audible: Boolean
+        get() = running && (queue.isNotEmpty() || SystemClock.elapsedRealtime() < audibleUntilMs)
+
     fun start(): Boolean {
         if (running) return true
 
@@ -104,6 +120,7 @@ class PcmPlayer(private val useMediaUsage: Boolean = false) {
         audioTrack = track
         running = true
         needsPrebuffer = true
+        audibleUntilMs = 0L
         try {
             track.play()
             runCatching { track.setVolume(volume) }
@@ -130,6 +147,7 @@ class PcmPlayer(private val useMediaUsage: Boolean = false) {
     fun flush() {
         synchronized(lock) {
             queue.clear()
+            audibleUntilMs = 0L
             // 끊긴 뒤에는 다시 프리버퍼를 채운 다음 재생한다.
             needsPrebuffer = true
             val track = audioTrack ?: return
@@ -173,6 +191,11 @@ class PcmPlayer(private val useMediaUsage: Boolean = false) {
                 }
             }
             if (!written) break
+            // 이 조각이 다 들릴 시각을 기록한다 (큐가 빈 뒤에도 실제 재생이 남아 있을 수 있다).
+            val chunkMs = chunk.size.toLong() * 1_000L / (SAMPLE_RATE.toLong() * 2L)
+            val now = SystemClock.elapsedRealtime()
+            val base = if (audibleUntilMs > now) audibleUntilMs else now
+            audibleUntilMs = base + chunkMs
         }
     }
 
@@ -195,6 +218,7 @@ class PcmPlayer(private val useMediaUsage: Boolean = false) {
     fun stop() {
         running = false
         queue.clear()
+        audibleUntilMs = 0L
         try {
             writer?.join(800)
         } catch (e: InterruptedException) {

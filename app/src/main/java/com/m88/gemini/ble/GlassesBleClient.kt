@@ -91,6 +91,12 @@ class GlassesBleClient(
 
         /** 안경 버튼/촬영 신호를 받았을 때 */
         fun onGlassesButton(label: String, hex: String)
+
+        /**
+         * 안경이 `54 06` 으로 알려 주는 사진 개수.
+         * M88Pro 는 촬영 버튼으로 사진이 저장되면 이 값이 1 늘어난다 (실물 로그로 확인).
+         */
+        fun onPhotoCount(count: Int) {}
         fun onThumbnail(jpeg: ByteArray)
         fun onPhotoFailed(reason: String)
         fun onLog(tag: String, text: String)
@@ -753,6 +759,8 @@ class GlassesBleClient(
         mainHandler.postDelayed({ sendM88Frame(M88Pro.buildTimeSyncFrame(), "시간 동기화") }, 1_000L)
         mainHandler.postDelayed({ sendM88Frame(M88Pro.buildBatteryQuery(), "배터리 조회") }, 1_400L)
         mainHandler.postDelayed({ sendM88Frame(M88Pro.buildDeviceInfoQuery(), "기기 정보") }, 1_800L)
+        // 사진 개수 기준값을 먼저 받아 둔다 — 이후 값이 늘어나면 '촬영 버튼' 으로 판단한다.
+        mainHandler.postDelayed({ sendM88Frame(M88Wifi.buildFileCountQuery(), "사진 개수 조회") }, 2_000L)
         mainHandler.postDelayed({
             listener.onLog(
                 "안내",
@@ -897,7 +905,20 @@ class GlassesBleClient(
 
             channel == M88Pro.CHAR_AI_NOTIFY -> handleAiFrame(value)
             first == GlassesProtocol.MAGIC -> handleHeyCyanChunk(value)
-            else -> listener.onLog("안경", "기타 알림($label): $hex")
+            else -> {
+                // 알 수 없는 채널이라도 버튼을 기다리는 중이면 촬영 신호일 수 있다고 알린다.
+                val now = System.currentTimeMillis()
+                if (value.size <= M88Pro.PACKET_SIZE && now < buttonWatchUntil) {
+                    buttonWatchUntil = 0L
+                    lastUnknownNotifyAt = now
+                    listener.onGlassesButton(
+                        "해석하지 못한 신호 — 버튼일 수 있음 ($label, " + M88Pro.opcodeName(first) + ")",
+                        hex
+                    )
+                } else {
+                    listener.onLog("안경", "기타 알림($label): $hex")
+                }
+            }
         }
     }
 
@@ -916,7 +937,13 @@ class GlassesBleClient(
         }
         val fileCount = M88Wifi.parseFileCount(value)
         if (fileCount != null) {
-            listener.onLog("안경", "안경에 남은 사진 ${fileCount}장")
+            // M88Pro 는 촬영 버튼으로 사진이 저장되면 `54 06 <n>` 의 n 이 1 늘어난다.
+            listener.onPhotoCount(fileCount)
+            return
+        }
+        // 나머지 `54 xx`(Wi-Fi 상태 0x12/0x13 에코 등)는 상태 알림이다 — 버튼으로 오인하지 않는다.
+        if ((value[0].toInt() and 0xFF) == M88Wifi.CMD) {
+            M88Wifi.describeAux(value)?.let { listener.onLog("안경", it) }
             return
         }
 
@@ -969,9 +996,30 @@ class GlassesBleClient(
 
     /** `0000fa00` AI 채널 응답 */
     private fun handleAiFrame(value: ByteArray) {
+        // 카메라(AI) 채널로 촬영 버튼 신호를 보내는 펌웨어도 있다 — 먼저 버튼 이벤트인지 본다.
+        if (value.size <= M88Pro.PACKET_SIZE) {
+            val event = M88Pro.parseEvent(value)
+            if (event is M88Pro.Event.Button) {
+                buttonWatchUntil = 0L
+                listener.onGlassesButton(event.label, M88Pro.hex(event.raw))
+                return
+            }
+        }
+
         val frame = M88Pro.parseAiFrame(value)
         if (frame == null) {
-            listener.onLog("안경", "AI 채널 알림(${value.size}B): " + M88Pro.hex(value))
+            val now = System.currentTimeMillis()
+            if (now < buttonWatchUntil) {
+                // 방금 버튼을 눌렀다고 보고 있을 때의 신호는 촬영 신호일 가능성이 높다.
+                buttonWatchUntil = 0L
+                lastUnknownNotifyAt = now
+                listener.onGlassesButton(
+                    "카메라 채널 신호 — 촬영 버튼일 수 있음",
+                    M88Pro.hex(value)
+                )
+            } else {
+                listener.onLog("안경", "AI 채널 알림(${value.size}B): " + M88Pro.hex(value))
+            }
             return
         }
         listener.onLog("안경", "AI 채널 응답: " + frame.describe())
