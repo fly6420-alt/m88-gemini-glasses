@@ -15,6 +15,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -276,7 +277,11 @@ fun MainScreen(viewModel: MainViewModel) {
             }
 
             Spacer(Modifier.height(12.dp))
-            StatusCard(state)
+            StatusCard(
+                state = state,
+                onTryConnectAudio = { viewModel.tryConnectGlassesAudio() },
+                onOpenBluetoothSettings = { viewModel.openBluetoothSettings() }
+            )
             Spacer(Modifier.height(12.dp))
 
             // ---------------------------------------------------------- 모드 프리셋
@@ -1016,7 +1021,29 @@ private fun SessionBadge(session: SessionState) {
 }
 
 @Composable
-private fun StatusCard(state: UiState) {
+private fun StatusCard(
+    state: UiState,
+    onTryConnectAudio: () -> Unit,
+    onOpenBluetoothSettings: () -> Unit
+) {
+    // 오디오(HFP/A2DP)와 BLE 를 따로 보여 준다. BLE 만 붙어 있어도 "연결 안 됨" 으로 보이지 않게.
+    val audioReady = state.glassesConnected
+    val bleReady = state.bleState == BleState.CONNECTED
+    val green = Color(0xFF2E7D32)
+    val gray = Color(0xFF9E9E9E)
+    val amber = Color(0xFFF9A825)
+    val glassValue = when {
+        audioReady && bleReady -> "${state.routeLabel} (BLE 연결)"
+        audioReady -> state.routeLabel
+        bleReady -> "BLE 연결됨 · 오디오 미연결"
+        else -> "연결 안 됨"
+    }
+    val glassDot = when {
+        audioReady -> green
+        bleReady -> amber
+        else -> gray
+    }
+
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = MaterialTheme.colorScheme.surface,
@@ -1025,9 +1052,50 @@ private fun StatusCard(state: UiState) {
         Column(Modifier.padding(14.dp)) {
             StatusLine(
                 label = "글래스",
-                value = if (state.glassesConnected) state.routeLabel else "연결 안 됨",
-                dotColor = if (state.glassesConnected) Color(0xFF2E7D32) else Color(0xFF9E9E9E)
+                value = glassValue,
+                dotColor = glassDot
             )
+            if (!audioReady && bleReady) {
+                // 안경은 잡혔지만 말소리가 갈 오디오가 없는 상태: 바로 시도할 수 있게 버튼 제공
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(start = 4.dp, top = 2.dp)
+                ) {
+                    TextButton(
+                        onClick = onTryConnectAudio,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                    ) {
+                        Text(
+                            text = if (state.audioAttempting) "연결 중…" else "오디오 연결 시도",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = amber
+                        )
+                    }
+                    Text(
+                        text = "·",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    TextButton(
+                        onClick = onOpenBluetoothSettings,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                    ) {
+                        Text(
+                            text = "블루투스 설정",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+                if (state.audioLinkNote.isNotBlank()) {
+                    Text(
+                        text = state.audioLinkNote,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(start = 8.dp, bottom = 2.dp)
+                    )
+                }
+            }
             Spacer(Modifier.height(6.dp))
             StatusLine(
                 label = "제미나이",

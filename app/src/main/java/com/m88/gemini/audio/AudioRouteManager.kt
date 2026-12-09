@@ -3,9 +3,12 @@ package com.m88.gemini.audio
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import androidx.core.content.ContextCompat
 
 /**
@@ -29,6 +32,34 @@ class AudioRouteManager(private val context: Context) {
         context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
     private var activeDeviceName: String? = null
+    private var deviceCallback: AudioDeviceCallback? = null
+
+    /**
+     * 안경 오디오가 붙거나 끊길 때(전원을 켜고 끌 때) 즉시 알려 준다.
+     * 3초 주기 갱신을 기다리지 않고 화면 상태를 바로 바꾸기 위한 것.
+     */
+    fun startDeviceMonitoring(onChanged: () -> Unit) {
+        if (deviceCallback != null) return
+        val callback = object : AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(addedDevices: Array<AudioDeviceInfo>?) {
+                onChanged()
+            }
+
+            override fun onAudioDevicesRemoved(removedDevices: Array<AudioDeviceInfo>?) {
+                onChanged()
+            }
+        }
+        val registered = runCatching {
+            audioManager.registerAudioDeviceCallback(callback, Handler(Looper.getMainLooper()))
+            true
+        }.getOrDefault(false)
+        if (registered) deviceCallback = callback
+    }
+
+    fun stopDeviceMonitoring() {
+        deviceCallback?.let { runCatching { audioManager.unregisterAudioDeviceCallback(it) } }
+        deviceCallback = null
+    }
 
     fun hasBluetoothPermission(): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true

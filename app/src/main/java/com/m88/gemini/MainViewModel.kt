@@ -1,6 +1,7 @@
 package com.m88.gemini
 
 import android.app.Application
+import android.bluetooth.BluetoothDevice
 import android.content.Context
 import android.net.Uri
 import android.os.Handler
@@ -11,6 +12,7 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.m88.gemini.audio.AudioRouteManager
+import com.m88.gemini.audio.GlassesAudioLink
 import com.m88.gemini.audio.PcmPlayer
 import com.m88.gemini.audio.PcmRecorder
 import com.m88.gemini.audio.TtsSpeaker
@@ -88,6 +90,10 @@ data class UiState(
     // 상태
     val routeLabel: String = "확인 중…",
     val glassesConnected: Boolean = false,
+    /** 안경 오디오(HFP/A2DP) 연결을 시도하는 중 */
+    val audioAttempting: Boolean = false,
+    /** 상단 글래스 카드에 보여 줄 오디오 연결 안내 (실패 사유·다음 할 일) */
+    val audioLinkNote: String = "",
     val session: SessionState = SessionState.IDLE,
     val log: List<LogEntry> = emptyList(),
     val autoPhoto: Boolean = true,
@@ -170,6 +176,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val conversationStore = ConversationStore(app)
     private val tts = TtsSpeaker(app)
+
+    /** 안경 블루투스 오디오(HFP/A2DP)를 대신 연결해 주는 도우미 */
+    private val audioLink = GlassesAudioLink(app) { event -> handleAudioLinkEvent(event) }
+
+    /** 마지막으로 오디오 연결을 시도한 시각 (자동 시도의 잦은 반복 방지) */
+    private var lastAudioAttemptAt = 0L
+
+    /** 대기 상태에서 TTS 를 안경 통화 경로로 보내고 있는지 */
+    private var standbyRouteActive = false
 
     private var player: PcmPlayer? = null
     private var recorder: PcmRecorder? = null
@@ -286,7 +301,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
         bleClient.setAutoReconnect(state.autoReconnect)
         // 앱을 열면 지난번에 쓰던 안경에 자동으로 붙어 본다 (안경 전원이 꺼져 있으면 켜질 때까지 기다린다).
-        mainHandler.postDelayed({ tryAutoConnectSavedGlasses() }, 1_500L)
+        mainHandler.postDelayed({
+            startGlassesAudioLink()
+            tryAutoConnectSavedGlasses()
+        }, 1_500L)
+        // 안경 전원을 켜고 끄면(오디오 장치 추가/제거) 화면 상태를 바로 갱신한다.
+        routeManager.startDeviceMonitoring { mainHandler.post { onAudioDevicesChanged() } }
         applyVoiceSettings()
         tts.setListener(object : TtsSpeaker.Listener {
             override fun onTtsStart() {
@@ -297,6 +317,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 state = state.copy(usingTts = false)
                 if (state.session == SessionState.LIVE && state.engine == EngineMode.REST) {
                     resumeRestListening()
+                } else if (state.session != SessionState.LIVE) {
+                    endStandbyRoute()
                 }
             }
 
@@ -629,6 +651,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     state = state.copy(bleState = bleState, bleStatusText = message)
                     if (bleState == BleState.CONNECTED) {
                         rememberGlasses()
+                        // BLE 만 붙은 상태일 수 있다. 오디오(HFP/A2DP)가 없으면 바로 밀어 준다.
+                        tryConnectGlassesAudio(auto = true)
                     }
                     if (bleState == BleState.DISCONNECTED && !state.autoReconnect) {
                         state = state.copy(
@@ -741,6 +765,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun refreshBlePermission() {
         state = state.copy(blePermissionText = BlePermissions.missingText(getApplication()))
+        // 권한을 막 허용한 경우에도 블루투스 방송 수신을 시작한다.
+        startGlassesAudioLink()
     }
 
     fun startBleScan() {
@@ -873,6 +899,157 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             .apply()
         // 안경이 연결되면 대화를 안 하고 있어도 안경 버튼 사진을 잡을 수 있게 감시를 켠다.
         if (state.autoPhoto) startPhotoWatcher()
+    }
+
+    // ---------------------------------------------------------------- 안경 블루투스 오디오
+
+    private fun startGlassesAudioLink() {
+        if (!BlePermissions.hasAll(getApplication())) return
+        audioLink.start()
+    }
+
+    /**
+     * 블루투스 방송(안경 전원 켜짐/ACL 연결/페어링 완료)을 받았을 때.
+     * 안경이 붙으면 오디오(HFP/A2DP)도 비어 있는지 확인해 바로 밀어 준다.
+     */
+    private fun handleAudioLinkEvent(event: GlassesAudioLink.Event) {
+        mainHandler.post {
+            when (event) {
+                is GlassesAudioLink.Event.AclConnected -> {
+                    val savedAddress = prefs.getString(KEY_GLASSES_ADDRESS, "").orEmpty()
+                    val savedName = prefs.getString(KEY_GLASSES_NAME, "").orEmpty()
+                    val ours = savedAddress.isBlank() ||
+                        savedAddress.equals(event.address, ignoreCase = true) ||
+                        (event.name.isNotBlank() && event.name.equals(savedName, ignoreCase = true))
+                    refreshRoute()
+                    if (ours) tryConnectGlassesAudio(auto = true)
+                }
+
+                is GlassesAudioLink.Event.AclDisconnected -> refreshRoute()
+
+                GlassesAudioLink.Event.AdapterOn -> {
+                    refreshRoute()
+                    tryConnectGlassesAudio(auto = true)
+                }
+
+                GlassesAudioLink.Event.AdapterOff -> {
+                    refreshRoute()
+                    state = state.copy(audioLinkNote = "")
+                }
+
+                is GlassesAudioLink.Event.BondChanged -> {
+                    if (event.state == BluetoothDevice.BOND_BONDED) {
+                        appendLog("시스템", "안경 페어링이 끝났습니다. 오디오 연결을 이어서 시도합니다.")
+                        tryConnectGlassesAudio(auto = true, force = true)
+                    }
+                }
+            }
+        }
+    }
+
+    /** 안경 오디오 장치가 붙거나 끊긴 순간 (AudioManager 콜백) */
+    private fun onAudioDevicesChanged() {
+        refreshRoute()
+        if (state.session == SessionState.LIVE && state.engine == EngineMode.LIVE) {
+            keepAudioRouteAlive()
+        }
+    }
+
+    /**
+     * 안경의 블루투스 오디오(통화·미디어)가 비어 있으면 연결을 시도한다.
+     * BLE 로 붙는 순간·안경 전원을 켜는 순간·폰 블루투스가 켜질 때 자동으로 부른다.
+     */
+    fun tryConnectGlassesAudio(auto: Boolean = false, force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force && now - lastAudioAttemptAt < 20_000L) return
+        lastAudioAttemptAt = now
+
+        val address = prefs.getString(KEY_GLASSES_ADDRESS, "").orEmpty()
+            .ifBlank { bleClient.lastConnectedAddress.orEmpty() }
+        val name = prefs.getString(KEY_GLASSES_NAME, "").orEmpty()
+            .ifBlank { state.bleDeviceName }
+        if (address.isBlank() && name.isBlank()) return
+
+        state = state.copy(audioAttempting = true)
+        if (!auto) appendLog("시스템", "안경 블루투스 오디오 연결을 시도합니다…")
+
+        // 자동 시도에서는 페어링 창을 띄우지 않는다 (사용자가 버튼을 눌렀을 때만).
+        val result = audioLink.connect(address, name, allowBonding = !auto)
+        val note = when (result) {
+            GlassesAudioLink.Result.ALREADY_CONNECTED -> ""
+            GlassesAudioLink.Result.WAITING_PROXY,
+            GlassesAudioLink.Result.REQUESTED -> "오디오 연결 요청 중…"
+
+            GlassesAudioLink.Result.BONDING ->
+                "페어링 창이 떴습니다. 안경의 '연결'을 눌러 주세요."
+
+            GlassesAudioLink.Result.NOT_BONDED ->
+                "폰에 아직 페어링되지 않았습니다. '블루투스 설정'에서 M88Pro 를 한 번 페어링해 주세요."
+
+            GlassesAudioLink.Result.NO_PERMISSION ->
+                "근처 기기 권한이 필요합니다. 앱 권한에서 '근처 기기'를 허용해 주세요."
+
+            GlassesAudioLink.Result.ADAPTER_OFF ->
+                "폰 블루투스가 꺼져 있습니다. 켜 두면 안경 전원을 켤 때 자동으로 붙습니다."
+
+            GlassesAudioLink.Result.NO_ADAPTER -> "이 폰에서 블루투스를 쓸 수 없습니다."
+
+            GlassesAudioLink.Result.BLOCKED ->
+                "안드로이드 정책상 앱이 오디오 연결을 직접 켤 수 없습니다. '블루투스 설정'에서 안경을 한 번 눌러 주세요."
+
+            GlassesAudioLink.Result.FAILED ->
+                "'블루투스 설정'에서 안경을 눌러 연결해 주세요."
+        }
+        state = state.copy(audioAttempting = false, audioLinkNote = note)
+
+        when (result) {
+            GlassesAudioLink.Result.ALREADY_CONNECTED -> {
+                refreshRoute()
+                if (!auto) appendLog("시스템", "안경 오디오가 이미 연결돼 있습니다.")
+            }
+
+            GlassesAudioLink.Result.REQUESTED,
+            GlassesAudioLink.Result.WAITING_PROXY -> {
+                appendLog("시스템", "안경 오디오 연결을 요청했습니다. 잠시 뒤 자동으로 확인합니다.")
+                scheduleAudioRouteRecheck()
+            }
+
+            else -> {
+                // 자동 시도에서 되풀이되는 안내로 대화 기록을 채우지 않는다.
+                if (!auto || result == GlassesAudioLink.Result.BLOCKED ||
+                    result == GlassesAudioLink.Result.NOT_BONDED
+                ) {
+                    appendLog("안내", note)
+                }
+                refreshRoute()
+            }
+        }
+    }
+
+    /** 연결 요청 뒤 몇 초간은 오디오 장치가 실제로 붙었는지 다시 확인한다. */
+    private fun scheduleAudioRouteRecheck() {
+        listOf(3_000L, 8_000L).forEach { waitMs ->
+            mainHandler.postDelayed({
+                refreshRoute()
+                if (state.session == SessionState.LIVE && state.engine == EngineMode.LIVE) {
+                    keepAudioRouteAlive()
+                }
+            }, waitMs)
+        }
+    }
+
+    /** 상단 글래스 카드의 '블루투스 설정' — 앱이 직접 못 붙일 때의 마지막 안내 경로 */
+    fun openBluetoothSettings() {
+        val opened = audioLink.openBluetoothSettings()
+        appendLog(
+            "시스템",
+            if (opened) {
+                "폰 블루투스 설정을 열었습니다. 목록에서 안경(M88Pro)을 눌러 연결해 주세요. " +
+                    "한 번 연결해 두면 다음부터는 안경 전원을 켤 때 폰이 먼저 붙습니다."
+            } else {
+                "블루투스 설정을 열지 못했습니다. 폰 설정 > 연결 > 블루투스에서 안경을 연결해 주세요."
+            }
+        )
     }
 
     // ---------------------------------------------------------------- 상태
@@ -1140,6 +1317,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
         // 대화를 끝내도 안경이 붙어 있으면 안경 버튼 사진은 계속 잡아 둔다.
         if (state.autoPhoto && state.bleState == BleState.CONNECTED) startPhotoWatcher()
+        standbyRouteActive = false
     }
 
     // ---------------------------------------------------------------- 텍스트 + TTS 폴백
@@ -1299,6 +1477,76 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         tts.speak(text)
     }
 
+    /**
+     * 대화를 시작하지 않은 대기 상태에서 사진을 바로 설명한다.
+     * 현재 선택된 모드의 시스템 프롬프트를 그대로 쓰고, 답은 TTS 로 안경(또는 폰) 스피커로 읽는다.
+     */
+    private fun analyzePhotoInStandby(uri: Uri) {
+        val apiKey = state.apiKey.trim()
+        if (apiKey.isEmpty()) return
+        appendLog("시스템", "사진을 바로 설명합니다 (${state.mode.label} 모드).")
+        state = state.copy(thinking = true)
+        viewModelScope.launch {
+            val jpeg = withContext(Dispatchers.IO) { ImageUtils.toJpeg(getApplication(), uri) }
+            if (jpeg == null) {
+                state = state.copy(thinking = false)
+                appendLog("오류", "사진을 읽지 못했습니다. 사진 접근 권한을 확인하세요.")
+                return@launch
+            }
+            val result = withContext(Dispatchers.IO) {
+                GeminiRestClient.generate(
+                    apiKey = apiKey,
+                    model = state.restModel,
+                    systemInstruction = buildSystemInstruction(),
+                    prompt = AUTO_PHOTO_PROMPT,
+                    jpeg = jpeg,
+                    maxOutputTokens = state.answerLength.maxTokens
+                )
+            }
+            state = state.copy(thinking = false)
+            result.onSuccess { reply ->
+                appendLog("제미나이", reply.text, replayable = true)
+                speakInStandby(reply.text)
+            }.onFailure { error ->
+                appendLog("오류", error.message ?: "사진 설명을 받지 못했습니다.")
+            }
+        }
+    }
+
+    /**
+     * 대기 상태의 음성 출력. 안경 오디오가 붙어 있으면 통화 경로(SCO)로 잠시 잡아
+     * 안경 스피커로 들리게 하고, 끝나면 원래대로 돌려놓는다.
+     */
+    private fun speakInStandby(text: String) {
+        val useGlasses = state.useBluetooth && routeManager.bluetoothAudioDevice() != null
+        if (useGlasses) {
+            val route = routeManager.startVoiceRoute(true)
+            state = state.copy(routeLabel = route.label, glassesConnected = route.isBluetooth)
+            if (route.isBluetooth) {
+                standbyRouteActive = true
+                tts.streamType = android.media.AudioManager.STREAM_VOICE_CALL
+                appendLog("시스템", "안경 스피커로 읽어 드립니다 (${route.label}).")
+                // SCO(통화 경로)가 자리 잡을 시간을 조금 준다.
+                mainHandler.postDelayed({
+                    if (state.session != SessionState.LIVE) tts.speak(text)
+                }, 700L)
+                return
+            }
+        }
+        tts.streamType = android.media.AudioManager.STREAM_MUSIC
+        standbyRouteActive = false
+        tts.speak(text)
+    }
+
+    /** 대기 상태 음성 출력이 끝나면 오디오 경로를 원래대로 되돌린다. */
+    private fun endStandbyRoute() {
+        if (!standbyRouteActive) return
+        standbyRouteActive = false
+        tts.streamType = android.media.AudioManager.STREAM_MUSIC
+        runCatching { routeManager.stopVoiceRoute() }
+        refreshRoute()
+    }
+
     private fun applyVoiceSettings() {
         tts.applySettings(
             volume = state.volume,
@@ -1414,11 +1662,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                                 .put("status", "unavailable")
                                 .put(
                                     "message",
-                                    "이 안경은 직접 촬영을 지원하지 않고 갤러리에도 최근 사진이 없습니다. " +
-                                        "사용자에게 앱의 '원터치 촬영' 버튼을 눌러 달라고 한국어로 짧게 말하세요."
+                                    "이 안경은 앱에서 촬영을 시작할 수 없고 갤러리에도 최근 사진이 없습니다. " +
+                                        "거절하지 말고, '안경의 촬영 버튼을 한 번 눌러 주시면 바로 보고 설명해 드릴게요'라고 " +
+                                        "한국어로 짧고 친절하게 안내하세요. 버튼을 누르면 사진이 곧 도착합니다."
                                 )
                         )
-                        appendLog("안내", "최근 사진이 없어 촬영을 대신할 수 없습니다. '📸 원터치 촬영'을 눌러 주세요.")
+                        appendLog("안내", "안경의 촬영 버튼을 한 번 눌러 주세요. 사진이 들어오면 바로 설명해 드립니다.")
+                        // 버튼을 누를 때까지 기다려 사진이 들어오면 바로 설명한다.
+                        bleClient.watchForButton(60)
+                        if (state.autoPhoto) {
+                            if (photoWatcher == null) startPhotoWatcher()
+                            photoWatcher?.expectPhotoSoon(30_000L)
+                        }
                     }
                 }
             }
@@ -1580,23 +1835,34 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         photoWatcher = null
     }
 
-    /** 갤러리에 새 사진이 생겼을 때 (대화 중이면 바로 설명하고, 아니면 받아 둔다) */
+    /**
+     * 갤러리에 새 사진이 생겼을 때.
+     *  - 대화 중(LIVE)이면 지금처럼 Live 세션으로 바로 보내 설명한다.
+     *  - 대화를 시작하지 않은 대기 상태라도 API 키가 있으면 REST 로 바로 분석해 음성으로 읽어 준다.
+     */
     private fun handleNewPhoto(uri: Uri) {
         if (!state.autoPhoto) return
-        if (state.session != SessionState.LIVE) {
-            // 대화가 꺼져 있어도 버리지 않고 기억해 둔다. 대화를 시작하면 바로 설명한다.
-            lastPendingPhotoUri = uri
-            lastPendingPhotoAt = System.currentTimeMillis()
-            appendLog(
-                "안경",
-                "안경으로 찍은 사진이 갤러리에 저장되었습니다. '대화 시작'을 누르면 바로 설명해 드립니다."
-            )
-            return
-        }
 
         val now = System.currentTimeMillis()
         if (now - lastAutoPhotoAt < 4_000L) return
         lastAutoPhotoAt = now
+
+        if (state.session != SessionState.LIVE) {
+            appendLog("안경", "안경으로 찍은 사진이 갤러리에 저장되었습니다.")
+            if (state.apiKey.trim().isNotEmpty()) {
+                // 대화 버튼을 누르지 않아도 바로 설명해 준다 (대화 기록에도 남는다).
+                analyzePhotoInStandby(uri)
+            } else {
+                // 키가 없으면 버리지 않고 기억해 두었다가 대화를 시작할 때 설명한다.
+                lastPendingPhotoUri = uri
+                lastPendingPhotoAt = now
+                appendLog(
+                    "안내",
+                    "설명을 들으려면 설정에서 Gemini API 키를 넣어 주세요. '대화 시작'을 눌러도 이 사진을 설명합니다."
+                )
+            }
+            return
+        }
 
         appendLog("시스템", "새 사진을 찾았습니다. 제미나이에게 보내는 중…")
 
@@ -1789,10 +2055,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             appendLog("시스템", "음성 촬영 트리거: '찍어' 를 듣고 안경으로 한 장 찍습니다.")
             bleClient.captureAiPhoto()
         } else {
+            // M88Pro 처럼 앱이 셔터를 누를 수 없는 안경: 제미나이가 직접 친절하게 안내하게 한다.
             appendLog(
                 "안내",
-                "음성 촬영 트리거: 이 안경은 앱이 셔터를 누를 수 없습니다. " +
-                    "안경 셔터로 찍으면 갤러리에 들어오는 순간 자동으로 설명합니다."
+                "음성 촬영 트리거: 이 안경은 앱이 촬영을 시작할 수 없습니다. 안경의 촬영 버튼을 한 번 눌러 주세요. " +
+                    "사진이 갤러리에 들어오면 바로 설명해 드립니다."
+            )
+            bleClient.watchForButton(60)
+            if (state.autoPhoto) {
+                if (photoWatcher == null) startPhotoWatcher()
+                photoWatcher?.expectPhotoSoon(30_000L)
+            }
+            client?.sendText(
+                "[앱 안내] 사용자가 방금 촬영을 요청했지만 이 안경(M88Pro)은 앱에서 셔터를 누를 수 없습니다. " +
+                    "'못 찍어요', '안 돼요'처럼 거절하지 말고, '안경의 촬영 버튼을 한 번 눌러 주시면 사진을 바로 보고 " +
+                    "설명해 드릴게요'라고 짧고 친절하게 한국어로 안내하세요."
             )
         }
     }
@@ -1838,6 +2115,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             - 사용자가 "이거 뭐야", "앞에 뭐 있어", "이거 읽어 줘" 처럼 지금 보는 것을 물으면
               스스로 take_photo 함수를 불러 사진을 확인한 뒤 답한다. 사진은 잠시 뒤 따로 도착한다.
             - 방금 사진을 받았다면 사진을 본 내용을 먼저 한 문장으로 요약하고, 이어서 질문에 답한다.
+            - take_photo 결과가 unavailable·failed·timeout 이거나 아직 사진이 오지 않았다면
+              "저는 볼 수 없어요", "안 돼요", "지원하지 않아요" 처럼 거절하지 않는다. 대신
+              "안경의 촬영 버튼을 한 번 눌러 주시면 바로 보고 말씀드릴게요" 라고 자연스럽고 짧게 안내하고,
+              사용자가 버튼을 눌러 사진이 도착하면 이어서 설명한다. 같은 안내를 두 번 넘게 되풀이하지 않는다.
         """.trimIndent()
 
         val role = when (state.mode) {
@@ -1885,6 +2166,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         super.onCleared()
         if (SessionBridge.actions === bridgeActions) SessionBridge.actions = null
         stopPhotoWatcher()
+        runCatching { routeManager.stopDeviceMonitoring() }
+        runCatching { audioLink.release() }
         runCatching { speechInput?.destroy() }
         runCatching { tts.shutdown() }
         runCatching { bleClient.close() }
