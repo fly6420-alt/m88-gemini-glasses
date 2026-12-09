@@ -261,6 +261,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** 안경 사진 가져오기: Wi-Fi 접속 IP 를 기다리는 곳 */
     private var wifiIpWaiter: CompletableDeferred<String?>? = null
 
+    /** 안경이 `54 04` 로 알려 준 서브넷 힌트 (예: `192.168.48.1` → `192.168.48`) — IP 보고가 없을 때 이 대역을 훑는다 */
+    private var lastReportedSubnetPrefix: String? = null
+
+    /** 이번 가져오기에서 안경이 `54 04`(상태 1 포함)를 한 번이라도 보냈는지 */
+    private var wifiStateReported = false
+
     /** 휴대폰 임시 핫스팟 */
     private val hotspot = LocalHotspot(app)
 
@@ -1517,6 +1523,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             var resultText = ""
             var success = false
             var downloadedCount = 0
+            // `54 13 01`(안경 Wi-Fi 켜기)을 실제로 보낸 경우에만 `54 13 00`(끄기)으로 마무리한다.
+            // 핫스팟을 열지 못했는데 끄기를 보내면 안경이 계속 쓰고 있는 Wi-Fi 를 꺼 버린다.
+            var wifiTurnedOn = false
             try {
                 step("휴대폰 임시 핫스팟을 엽니다…")
                 val hotspotResult = withContext(Dispatchers.IO) { hotspot.start() }
@@ -1539,14 +1548,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     listOf(M88Wifi.buildWifiSwitch(true) to "안경 Wi-Fi 켜기"),
                     withResponse = true
                 )
+                wifiTurnedOn = true
 
                 step("안경이 접속하기를 기다립니다…")
-                // "" 는 "안경이 응답은 했지만 쓸 수 있는 주소가 없다" 는 뜻이다.
-                var reported = awaitWifiIp(20_000L)
-                var ip: String? = reported?.ifBlank { null }
-                if (reported == null) {
+                // 실물 로그(08:22:16~08:22:28): 안경은 `54 04 01 c0a83001`(상태 1, 게이트웨이
+                // 192.168.48.1)을 먼저 보내고, DHCP 와 FTP 서버를 올린 뒤 `54 04 02 <안경 IP>` 를 보낸다.
+                // 예전 코드는 상태 1 에서 대기를 끝내 버려 안경이 FTP 를 열기도 전에 포기했다.
+                // 이제는 **쓸 수 있는 안경 IP**(상태 2, 휴대폰 주소가 아님)만 대기를 끝낸다.
+                wifiStateReported = false
+                lastReportedSubnetPrefix = null
+                var reported = awaitWifiIp(12_000L)
+                if (reported == null && !wifiStateReported) {
+                    // `54 04` 자체가 한 번도 안 왔다 — 안경이 접속 정보를 잊었을 수 있으니
+                    // Wi-Fi 켜기만이 아니라 자격증명부터 다시 보낸다.
                     step("IP 보고가 없어 SSID·비밀번호를 다시 보냅니다…")
-                    // Wi-Fi 켜기만 다시 보내면 안경이 접속 정보를 잊은 경우 실패한다 — 자격증명부터 다시.
                     bleClient.sendM88Commands(
                         M88Wifi.credentialFrames(credentials.ssid, credentials.passphrase),
                         withResponse = true,
@@ -1556,12 +1571,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         listOf(M88Wifi.buildWifiSwitch(true) to "안경 Wi-Fi 다시 켜기"),
                         withResponse = true
                     )
-                    reported = awaitWifiIp(15_000L)
-                    ip = reported?.ifBlank { null }
+                    wifiTurnedOn = true
+                    reported = awaitWifiIp(12_000L)
                 }
+                var ip: String? = reported
                 if (ip == null) {
-                    step("핫스팟 안에서 안경 FTP를 찾습니다…")
-                    ip = withContext(Dispatchers.IO) { GlassesFtp.findGlassesHost() }
+                    // 상태 1(접속 중)은 받았는데 `54 04 02` 가 끝내 안 오는 펌웨어를 대비한다.
+                    // 안경이 알려 준 서브넷(예: 192.168.48)을 훑어 FTP(21) 인사를 돌려주는 호스트를 찾는다.
+                    // 안경이 DHCP 로 IP 를 받은 뒤 FTP 서버를 여는 데 몇 초 걸리므로,
+                    // 2초 간격으로 최대 4번 다시 찾는다 (탐색 자체는 힌트 서브넷을 우선 훑는다).
+                    step("안경이 IP를 알려 주지 않아 핫스팟 안에서 FTP를 찾습니다…")
+                    ip = findGlassesHostRetrying(attempts = 4, intervalMs = 2_000L)
                 }
                 if (ip == null) {
                     resultText = "안경이 핫스팟에 붙지 않았습니다. 안경 전원을 켜 둔 채 다시 시도해 주세요. " +
@@ -1579,7 +1599,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 } catch (e: Exception) {
                     // IP 는 받았는데 FTP 가 거부된 경우, 핫스팟 안에서 한 번 더 찾아 본다.
                     step("FTP 접속 실패 — 안경 주소를 다시 찾아봅니다…")
-                    val retryHost = withContext(Dispatchers.IO) { GlassesFtp.findGlassesHost() }
+                    val retryHost = withContext(Dispatchers.IO) {
+                        GlassesFtp.findGlassesHost(hintPrefix = lastReportedSubnetPrefix)
+                    }
                     if (retryHost != null) {
                         ip = retryHost
                         withContext(Dispatchers.IO) { fetchNewPhotos(ip, limit) }
@@ -1645,8 +1667,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     if (success && downloadedCount > 0) {
                         doneFrames.add(M88Wifi.buildDownloadDone() to "다운로드 완료 알림")
                     }
-                    doneFrames.add(M88Wifi.buildWifiSwitch(false) to "안경 Wi-Fi 끄기")
-                    bleClient.sendM88Commands(doneFrames, withResponse = false, gapMs = 120L)
+                    // `54 13 00`(안경 Wi-Fi 끄기)도 **이번에 직접 켰을 때만** 보낸다.
+                    // 핫스팟을 못 열어 아무것도 보내지 않은 경우(08:22:54 연속 촬영)에 끄기를 보내면,
+                    // 다른 가져오기가 쓰고 있는 안경 Wi-Fi 를 꺼 버린다.
+                    if (wifiTurnedOn) {
+                        doneFrames.add(M88Wifi.buildWifiSwitch(false) to "안경 Wi-Fi 끄기")
+                    }
+                    if (doneFrames.isNotEmpty()) {
+                        bleClient.sendM88Commands(doneFrames, withResponse = false, gapMs = 120L)
+                    }
                 }
                 withContext(Dispatchers.IO) { runCatching { hotspot.stop() } }
                 wifiIpWaiter = null
@@ -1674,27 +1703,60 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         return ip
     }
 
-    /** 안경 Wi-Fi 상태 알림 처리 */
+    /** 안경 Wi-Fi 상태 알림 처리 (`54 04 <state> <ip>`) */
     private fun onWifiReported(wifiState: Int, ip: String?) {
-        // 실물 로그에서 안경이 `54 04 01 c0a83001`(192.168.48.1 = 휴대폰 핫스팟 주소)을 보고했다.
-        // 휴대폰 자신의 주소는 안경 주소가 아니므로, 그 값으로는 FTP 를 시도하지 않고 직접 찾는다.
-        val usable = ip != null && !GlassesFtp.isOwnAddress(ip)
+        // 실물 로그(08:22:18): `54 04 01 c0a83001` — 상태 1 은 안경이 "핫스팟에 접속 중"이라는
+        // 알림이고 뒤 4바이트는 게이트웨이(휴대폰 핫스팟 주소 192.168.48.1)다.
+        // 이때 대기를 끝내면 안경이 DHCP·FTP 를 올리기도 전에 포기하게 된다
+        // (08:22:27 에 안경 Wi-Fi 를 꺼 버린 원인). 쓸 수 있는 안경 IP 는 `54 04 02 <안경 IP>` 로 온다.
+        wifiStateReported = true
+        // 어느 상태든 알려 준 서브넷은 기억해 둔다 — `54 04 02` 가 안 와도 이 대역을 훑어 찾는다.
+        if (ip != null) {
+            val prefix = ip.substringBeforeLast('.', "")
+            if (prefix.count { it == '.' } == 2) lastReportedSubnetPrefix = prefix
+        }
+        val usable = ip != null && !GlassesFtp.isOwnAddress(ip) && wifiState == M88Wifi.STATE_CONNECTED
         if (state.photoImporting || ip != null) {
             appendLog(
                 "안경",
                 when {
                     ip == null -> "안경 Wi-Fi 상태 $wifiState"
                     usable -> "안경 Wi-Fi 접속됨 · 안경 IP $ip"
+                    wifiState < M88Wifi.STATE_CONNECTED ->
+                        "안경 Wi-Fi 접속 중(상태 $wifiState, $ip) — 안경 IP 보고를 계속 기다립니다"
                     else -> "안경 Wi-Fi 상태 $wifiState · 보고된 $ip 는 휴대폰 주소라 안경 주소를 직접 찾습니다"
                 }
             )
         }
+        // 쓸 수 있는 안경 IP 일 때만 대기를 끝낸다. 상태 1(접속 중)이나 휴대폰 주소는
+        // 완료시키지 않고 힌트 서브넷만 저장한 채 `54 04 02`(상태 2 + 안경 IP)를 계속 기다린다.
         if (usable) {
             wifiIpWaiter?.complete(ip)
-        } else if (ip != null) {
-            // 보고는 왔지만 주소를 믿을 수 없다 — "" 로 알려 바로 주소 찾기로 넘어가게 한다.
-            wifiIpWaiter?.complete("")
         }
+    }
+
+    /**
+     * 핫스팟 안에서 안경 FTP 호스트를 찾는다. 실패하면 [intervalMs] 쉬고 최대 [attempts]번 다시 찾는다.
+     * 안경이 `54 04 01` 로 알려 준 힌트 서브넷(예: 192.168.48)을 가장 먼저 훑는다.
+     */
+    private suspend fun findGlassesHostRetrying(
+        attempts: Int = 4,
+        intervalMs: Long = 2_000L
+    ): String? = withContext(Dispatchers.IO) {
+        var host: String? = null
+        for (attempt in 1..attempts) {
+            if (attempt > 1) delay(intervalMs)
+            host = GlassesFtp.findGlassesHost(hintPrefix = lastReportedSubnetPrefix)
+            if (host != null) {
+                Log.d("GlassesPhoto", "안경 FTP 발견 (탐색 $attempt/$attempts)")
+                return@withContext host
+            }
+            Log.d(
+                "GlassesPhoto",
+                "안경 FTP 탐색 $attempt/$attempts 실패 (힌트 ${lastReportedSubnetPrefix ?: "없음"})"
+            )
+        }
+        null
     }
 
     /** FTP 로 안경의 새 사진만 받아 갤러리에 저장하고, 저장된 Uri 목록을 돌려준다. */

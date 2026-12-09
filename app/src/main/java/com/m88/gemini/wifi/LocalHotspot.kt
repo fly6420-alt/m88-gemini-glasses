@@ -10,6 +10,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
 
@@ -75,7 +76,11 @@ class LocalHotspot(private val context: Context) {
         if (missing.isNotEmpty()) {
             return Result.failure(SecurityException("핫스팟 권한이 없습니다: " + missing.joinToString()))
         }
+        // 이전 reservation 을 닫은 직후 바로 startLocalOnlyHotspot() 을 부르면
+        // 시스템이 아직 핫스팟을 해제하는 중이라 실패할 수 있다 (08:22:54 연속 촬영 로그).
+        // 해제가 끝날 여유를 두고 시작한다.
         stop()
+        delay(300L)
         return suspendCancellableCoroutine { cont ->
             val callback = object : WifiManager.LocalOnlyHotspotCallback() {
                 override fun onStarted(newReservation: WifiManager.LocalOnlyHotspotReservation) {

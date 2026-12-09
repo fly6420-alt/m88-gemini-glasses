@@ -35,10 +35,22 @@ class GlassesFtp private constructor(
          * 휴대폰이 방금 연 핫스팟(예: 192.168.48.1/24) 은 안경 한 대만 붙어 있는 우리망이다.
          * 그래서 .2~.254 를 여러 개씩 동시에 접속해 FTP(21) 인사를 `220` 으로 돌려주는 호스트를 찾는다.
          * (한 번에 하나씩 250ms 로 훑으면 1분이 넘게 걸려 실제로는 못 찾던 것을 병렬로 바꿨다)
+         *
+         * @param hintPrefix 안경이 `54 04` 로 알려 준 서브넷(예: `192.168.48`).
+         *   주어지면 **가장 먼저** 훑는다 — 안드로이드 17·삼성 기기에서 `NetworkInterface` 열거가
+         *   핫스팟 인터페이스를 놓쳐도 이 대역은 확실히 훑을 수 있다.
          */
-        fun findGlassesHost(timeoutMs: Int = 220, poolSize: Int = 48): String? {
-            val prefixes = ownHotspotPrefixes()
+        fun findGlassesHost(
+            timeoutMs: Int = 300,
+            poolSize: Int = 48,
+            hintPrefix: String? = null
+        ): String? {
+            val prefixes = LinkedHashSet<String>()
+            // 힌트 서브넷을 최우선으로 — 안경이 알려 준 대역이 실제로 안경이 붙은 망이다.
+            hintPrefix?.trim()?.takeIf { it.isNotEmpty() }?.let { prefixes.add(it) }
+            prefixes.addAll(ownHotspotPrefixes())
             if (prefixes.isEmpty()) return null
+            Log.d(TAG, "FTP 탐색 대역: " + prefixes.joinToString())
             val candidates = ArrayList<String>()
             for (prefix in prefixes) {
                 for (host in 2..254) candidates.add("$prefix.$host")
@@ -58,7 +70,7 @@ class GlassesFtp private constructor(
                         }
                     }
                 }
-                // 가장 빠른 응답을 먼저 받기 위해 조금씩 기다린다 (전체 .2~.254 / 48개 동시 ≈ 2~4초).
+                // 가장 빠른 응답을 먼저 받기 위해 조금씩 기다린다 (전체 .2~.254 / 48개 동시 ≈ 4~6초).
                 val deadline = System.currentTimeMillis() + 12_000L
                 while (System.currentTimeMillis() < deadline && found.get() == null) {
                     if (remaining.get() <= 0) break
