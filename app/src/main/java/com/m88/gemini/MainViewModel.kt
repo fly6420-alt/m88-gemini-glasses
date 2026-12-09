@@ -1307,7 +1307,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (!hasRecordPermission()) return
         if (wakeListening) return
         // TTS 가 읽는 중에는 호출어 인식기를 켜지 않는다 (TTS 소리를 '자비스' 로 알아듣지 않게).
-        if (tts.isSpeaking || state.usingTts) return
+        if (tts.isSpeaking) return
         val input = wakeInput ?: SpeechInput(getApplication()).also { wakeInput = it }
         if (!input.isAvailable()) {
             state = state.copy(
@@ -1371,7 +1371,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (state.session != SessionState.IDLE) return
         if (!hasRecordPermission()) return
         // 대기 중 사진 설명(TTS)을 읽는 동안은 호출어를 켜지 않는다.
-        if (tts.isSpeaking || state.usingTts) return
+        if (tts.isSpeaking) return
 
         if (!wakeListening) {
             startWakeListening()
