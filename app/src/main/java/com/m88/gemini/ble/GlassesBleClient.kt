@@ -317,7 +317,7 @@ class GlassesBleClient(
         if (!enabled) cancelReconnect()
     }
 
-    private fun connectInternal(address: String, name: String) {
+    private fun connectInternal(address: String, name: String, autoConnect: Boolean = false) {
         val localAdapter = adapter
         if (localAdapter == null || localAdapter.isEnabled != true) {
             listener.onLog("안내", "블루투스가 꺼져 있습니다. 켜지면 안경에 자동으로 연결합니다 " +
@@ -345,7 +345,7 @@ class GlassesBleClient(
 
         listener.onBleState(BleState.CONNECTING, "$name 에 연결하는 중…")
         gatt = try {
-            device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+            device.connectGatt(context, autoConnect, gattCallback, BluetoothDevice.TRANSPORT_LE)
         } catch (e: SecurityException) {
             listener.onLog("오류", "블루투스 연결 권한이 없습니다: ${e.message}")
             null
@@ -541,11 +541,15 @@ class GlassesBleClient(
                 if (manualDisconnect || !autoReconnect || lastAddress == null) break
                 if (isLinkUp) break
                 listener.onLog("시스템", "안경에 다시 연결하는 중… (${reconnectAttempts}번째 시도)")
-                connectInternal(address, name)
+                // 처음 몇 번은 빠른 직접 연결, 그 뒤로는 전원이 켜질 때까지 기다리는
+                // autoConnect(컨트롤러가 광고를 보면 붙는 방식)로 시도한다.
+                val useAutoConnect = reconnectAttempts > 3
+                connectInternal(address, name, autoConnect = useAutoConnect)
 
                 // 연결되거나 GATT 가 정리될 때까지 잠시 기다린 뒤 다음 시도로 넘어간다.
+                val maxWait = if (useAutoConnect) 30_000L else 8_000L
                 var waited = 0L
-                while (waited < 12_000L && !isLinkUp && !manualDisconnect) {
+                while (waited < maxWait && !isLinkUp && !manualDisconnect) {
                     delay(500L)
                     waited += 500L
                 }
