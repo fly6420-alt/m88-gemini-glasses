@@ -1574,7 +1574,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 step("안경 사진 목록을 받는 중…")
                 // 방금 찍은 사진만 필요하므로 자동 가져오기는 최신 3장, 직접 가져오기는 최신 10장까지.
                 val limit = if (auto) 3 else 10
-                val downloaded = try {
+                var downloaded = try {
                     withContext(Dispatchers.IO) { fetchNewPhotos(ip, limit) }
                 } catch (e: Exception) {
                     // IP 는 받았는데 FTP 가 거부된 경우, 핫스팟 안에서 한 번 더 찾아 본다.
@@ -1586,6 +1586,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     } else {
                         throw e
                     }
+                }
+                if (downloaded.isEmpty() && auto) {
+                    // 촬영 직후에는 안경이 파일을 다 쓰기 전일 수 있다 — 한 번만 더 확인한다.
+                    step("사진이 아직 저장 중일 수 있어 잠시 뒤 다시 확인합니다…")
+                    delay(1_500L)
+                    val retry = runCatching {
+                        withContext(Dispatchers.IO) { fetchNewPhotos(ip, limit) }
+                    }.getOrDefault(emptyList())
+                    if (retry.isNotEmpty()) downloaded = retry
                 }
                 if (downloaded.isEmpty()) {
                     resultText = "안경에 새로 가져올 사진이 없습니다."
@@ -1700,11 +1709,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         )
         val saved = ArrayList<Uri>()
         try {
-            // 핫스팟이 막 열린 직후에는 FTP 목록이 비어 있을 수 있다.
-            // 400ms 간격으로 최대 3번 다시 조회한다.
+            // 핫스팟이 막 열린 직후나 안경 FTP 서버가 늦게 뜨면 목록이 비어 있을 수 있다.
+            // 500ms 간격으로 최대 5번 다시 조회한다.
             var targets: List<GlassesFtp.RemoteFile> = emptyList()
             var attempt = 0
-            while (attempt < 3) {
+            while (attempt < 5) {
                 val files = ftp.listFiles()
                     .filter { it.name.endsWith(".jpg", true) || it.name.endsWith(".jpeg", true) }
                     .sortedWith(
@@ -1718,8 +1727,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     .reversed()
                 if (targets.isNotEmpty()) break
                 attempt += 1
-                if (attempt < 3) {
-                    runCatching { Thread.sleep(400L) }
+                if (attempt < 5) {
+                    runCatching { Thread.sleep(500L) }
                 }
             }
             if (targets.isEmpty()) {
