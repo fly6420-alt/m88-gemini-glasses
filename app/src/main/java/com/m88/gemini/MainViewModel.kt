@@ -794,9 +794,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     appendLog("안경", "🕶️ 안경 버튼/촬영 신호를 받았습니다: $label ($hex)")
                     val isShutter = label.contains("촬영") || label.contains("셔터")
                     if (isShutter && state.autoImportPhotos && bleClient.isM88Pro()) {
-                        // 안경이 사진을 저장했을 것이므로, 잠시 뒤 Wi-Fi 로 직접 가져온다.
-                        appendLog("시스템", "🕶️ 사진을 안경에서 직접 가져옵니다(3초 뒤 시작)…")
-                        mainHandler.postDelayed({ importGlassesPhotos(auto = true) }, 3_000L)
+                        // 안경이 사진을 저장했을 것이므로 바로 Wi-Fi 준비를 시작한다 (대기 없음).
+                        appendLog("시스템", "🕶️ 사진을 안경에서 바로 가져옵니다…")
+                        importGlassesPhotos(auto = true)
                     }
                     if (state.autoPhoto) {
                         if (photoWatcher == null) startPhotoWatcher()
@@ -1502,18 +1502,27 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         )
         val saved = ArrayList<Uri>()
         try {
-            val files = ftp.listFiles()
-                .filter { it.name.endsWith(".jpg", true) || it.name.endsWith(".jpeg", true) }
-                .sortedWith(
-                    compareByDescending<GlassesFtp.RemoteFile> { it.modifiedMs }
-                        .thenByDescending { it.name }
-                )
-            if (files.isEmpty()) return emptyList()
-            // 오래된 것부터 저장해, 갤러리에서 가장 최근 사진이 마지막에 오도록 한다.
-            val targets = files
-                .filterNot { imported.contains("${it.name}:${it.size}") }
-                .take(12)
-                .reversed()
+            // 핫스팟이 막 열린 직후에는 FTP 목록이 비어 있을 수 있다.
+            // 400ms 간격으로 최대 3번 다시 조회한다.
+            var targets: List<GlassesFtp.RemoteFile> = emptyList()
+            var attempt = 0
+            while (attempt < 3) {
+                val files = ftp.listFiles()
+                    .filter { it.name.endsWith(".jpg", true) || it.name.endsWith(".jpeg", true) }
+                    .sortedWith(
+                        compareByDescending<GlassesFtp.RemoteFile> { it.modifiedMs }
+                            .thenByDescending { it.name }
+                    )
+                targets = files
+                    .filterNot { imported.contains("${it.name}:${it.size}") }
+                    .take(12)
+                    .reversed()
+                if (targets.isNotEmpty()) break
+                attempt += 1
+                if (attempt < 3) {
+                    runCatching { Thread.sleep(400L) }
+                }
+            }
             if (targets.isEmpty()) return emptyList()
 
             for (file in targets) {
