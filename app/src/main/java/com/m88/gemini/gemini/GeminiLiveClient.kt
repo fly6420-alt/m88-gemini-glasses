@@ -116,12 +116,15 @@ class GeminiLiveClient(private val listener: Listener) {
         model: String,
         systemInstruction: String,
         voiceName: String = "Aoede",
-        silenceDurationMs: Int = 800,
-        enableToolCalls: Boolean = true
+        silenceDurationMs: Int = 450,
+        enableToolCalls: Boolean = true,
+        disableThinking: Boolean = true
     ) {
         closeNotified = false
         ready = false
-        pendingSetup = buildSetup(model, systemInstruction, voiceName, silenceDurationMs, enableToolCalls).toString()
+        pendingSetup = buildSetup(
+            model, systemInstruction, voiceName, silenceDurationMs, enableToolCalls, disableThinking
+        ).toString()
 
         val url = WS_BASE + "?key=" + URLEncoder.encode(apiKey, "UTF-8")
         val request = try {
@@ -138,12 +141,18 @@ class GeminiLiveClient(private val listener: Listener) {
         systemInstruction: String,
         voiceName: String,
         silenceDurationMs: Int,
-        enableToolCalls: Boolean
+        enableToolCalls: Boolean,
+        disableThinking: Boolean = true
     ): JSONObject {
         val modelName = if (model.startsWith("models/")) model else "models/$model"
 
         val generationConfig = JSONObject().apply {
             put("responseModalities", JSONArray().put("AUDIO"))
+            // 2.5 flash 계열이 매 턴 오래 "생각"하지 않게 한다 (응답이 빨라진다).
+            // 모델이 이 항목을 거부하면 ViewModel 의 setupStage 폴백이 이것만 빼고 다시 연결한다.
+            if (disableThinking) {
+                put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+            }
             put(
                 "speechConfig",
                 JSONObject().apply {

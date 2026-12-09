@@ -21,6 +21,12 @@ class PcmPlayer(private val useMediaUsage: Boolean = false) {
         const val SAMPLE_RATE = 24_000
         private const val TAG = "PcmPlayer"
         private const val MAX_QUEUED_CHUNKS = 80 // 약 3초 분량까지만 대기
+
+        /** 재생을 시작하기 전에 모아 두는 최소 조각 수 (약 80~120ms) */
+        private const val PREBUFFER_CHUNKS = 2
+
+        /** 프리버퍼를 기다리는 최대 시간 — 이보다 늦으면 있는 만큼 먼저 재생한다 */
+        private const val PREBUFFER_MAX_MS = 120L
     }
 
     private var audioTrack: AudioTrack? = null
@@ -34,6 +40,10 @@ class PcmPlayer(private val useMediaUsage: Boolean = false) {
     /** 0.0 ~ 1.0 재생 음량 (설정 화면 슬라이더) */
     @Volatile
     private var volume: Float = 1.0f
+
+    /** 첫 소리(또는 끊긴 뒤 첫 소리)를 바로 쓰지 않고 잠깐 모아 두었다가 재생할지 */
+    @Volatile
+    private var needsPrebuffer = true
 
     fun setVolume(value: Float) {
         volume = value.coerceIn(0f, 1f)
@@ -57,7 +67,8 @@ class PcmPlayer(private val useMediaUsage: Boolean = false) {
             Log.w(TAG, "AudioTrack 최소 버퍼 계산 실패: $minBuffer")
             return false
         }
-        val bufferSize = maxOf(minBuffer * 2, SAMPLE_RATE * 2 / 5) // 약 200ms
+        // 500ms 분량을 잡아 두어 네트워크 지터로 인한 언더런(뚝뚝 끊김·지직)을 줄인다.
+        val bufferSize = maxOf(minBuffer * 3, SAMPLE_RATE * 2 / 2)
 
         val track = try {
             AudioTrack.Builder()
@@ -92,6 +103,7 @@ class PcmPlayer(private val useMediaUsage: Boolean = false) {
 
         audioTrack = track
         running = true
+        needsPrebuffer = true
         try {
             track.play()
             runCatching { track.setVolume(volume) }
@@ -118,6 +130,8 @@ class PcmPlayer(private val useMediaUsage: Boolean = false) {
     fun flush() {
         synchronized(lock) {
             queue.clear()
+            // 끊긴 뒤에는 다시 프리버퍼를 채운 다음 재생한다.
+            needsPrebuffer = true
             val track = audioTrack ?: return
             try {
                 track.pause()
@@ -138,6 +152,12 @@ class PcmPlayer(private val useMediaUsage: Boolean = false) {
                 break
             }
             if (chunk == null) continue
+
+            if (needsPrebuffer) {
+                prebuffer()
+                needsPrebuffer = false
+            }
+
             val written = synchronized(lock) {
                 val track = audioTrack
                 if (track == null || !running) {
@@ -153,6 +173,22 @@ class PcmPlayer(private val useMediaUsage: Boolean = false) {
                 }
             }
             if (!written) break
+        }
+    }
+
+    /**
+     * 첫 조각을 받은 뒤 PREBUFFER_CHUNKS 이상 모이거나 PREBUFFER_MAX_MS 가 지날 때까지 기다린다.
+     * 초반 언더런으로 소리가 끊기는 것을 막는다.
+     */
+    private fun prebuffer() {
+        val deadline = System.currentTimeMillis() + PREBUFFER_MAX_MS
+        while (running && queue.size < PREBUFFER_CHUNKS && System.currentTimeMillis() < deadline) {
+            try {
+                Thread.sleep(10)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return
+            }
         }
     }
 

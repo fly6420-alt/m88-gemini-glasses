@@ -744,11 +744,11 @@ fun MainScreen(viewModel: MainViewModel) {
                         )
                         Text(
                             text = if (state.glassesMic) {
-                                "안경 마이크·스피커를 통화(SCO) 경로로 씁니다. 음질이 통화용이라 좋지만, " +
-                                    "이때는 안경 본체 촬영 버튼이 잠깁니다."
+                                "안경 마이크·스피커를 통화(SCO) 경로로 씁니다. 통화 대역폭이라 소리가 작거나 " +
+                                    "지지직거리고, 안경 본체 촬영 버튼이 잠깁니다."
                             } else {
-                                "폰 마이크로 듣고 소리는 안경 스피커(미디어)로 보냅니다. 통화모드가 아니라서 " +
-                                    "대화 중에도 안경 촬영 버튼을 쓸 수 있습니다."
+                                "폰 마이크로 듣고 소리는 안경 스피커(A2DP 미디어)로 보냅니다. 음질이 좋고 " +
+                                    "대화 중에도 안경 촬영 버튼을 쓸 수 있습니다 — 소리가 깨지거나 버튼이 안 눌리면 이 상태로 두세요."
                             },
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant

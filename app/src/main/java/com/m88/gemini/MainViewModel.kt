@@ -74,7 +74,7 @@ data class UiState(
     val restModel: String = "gemini-2.5-flash",
     val useBluetooth: Boolean = true,
     /** 안경 마이크(통화모드) 사용. 끄면 폰 마이크 + 안경 스피커(미디어) 로 동작해 안경 촬영 버튼을 쓸 수 있다. */
-    val glassesMic: Boolean = true,
+    val glassesMic: Boolean = false,
     val engine: EngineMode = EngineMode.LIVE,
     val answerLength: AnswerLength = AnswerLength.NORMAL,
     val voiceName: String = "Aoede",
@@ -83,7 +83,7 @@ data class UiState(
     val pitch: Float = 1.0f,
     val ttsVoice: String = "",
     val ttsVoices: List<String> = emptyList(),
-    val vadSilenceMs: Int = 800,
+    val vadSilenceMs: Int = 450,
     val backgroundMode: Boolean = true,
     val autoReconnect: Boolean = true,
     val customPrompt: String = "",
@@ -299,7 +299,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 .ifBlank { GeminiLiveClient.DEFAULT_MODEL },
             restModel = prefs.getString(KEY_REST_MODEL, "").orEmpty().ifBlank { "gemini-2.5-flash" },
             useBluetooth = prefs.getBoolean(KEY_BLUETOOTH, true),
-            glassesMic = prefs.getBoolean(KEY_GLASSES_MIC, true),
+            glassesMic = prefs.getBoolean(KEY_GLASSES_MIC, false),
             engine = runCatching {
                 EngineMode.valueOf(
                     prefs.getString(KEY_ENGINE, EngineMode.LIVE.name).orEmpty()
@@ -315,7 +315,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             speechRate = prefs.getFloat(KEY_SPEECH_RATE, 0.85f),
             pitch = prefs.getFloat(KEY_PITCH, 1.0f),
             ttsVoice = prefs.getString(KEY_TTS_VOICE, "").orEmpty(),
-            vadSilenceMs = prefs.getInt(KEY_VAD_SILENCE, 800),
+            vadSilenceMs = prefs.getInt(KEY_VAD_SILENCE, 450),
             backgroundMode = prefs.getBoolean(KEY_BACKGROUND, true),
             autoReconnect = prefs.getBoolean(KEY_AUTO_RECONNECT, true),
             customPrompt = prefs.getString(KEY_CUSTOM_PROMPT, "").orEmpty(),
@@ -1310,7 +1310,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             systemInstruction = buildSystemInstruction(),
             voiceName = state.voiceName,
             silenceDurationMs = if (setupStage <= 1) state.vadSilenceMs else 0,
-            enableToolCalls = setupStage == 0
+            enableToolCalls = setupStage == 0,
+            // 3단계까지는 thinking 끄기를 유지하고, 그것이 문제면 4단계에서 빼고 다시 연결한다.
+            disableThinking = setupStage <= 2
         )
     }
 
@@ -1738,15 +1740,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
 
-        // 모델이 함수 호출·VAD 설정을 거부한 경우: 하나씩 빼고 다시 연결해 본다.
-        if (setupStage < 2) {
+        // 모델이 함수 호출·VAD·thinking 설정을 거부한 경우: 하나씩 빼고 다시 연결해 본다.
+        if (setupStage < 3) {
             setupStage += 1
             appendLog(
                 "안내",
-                if (setupStage == 1) {
-                    "이 모델이 사진 자동 요청(함수 호출)을 받지 않아 그 기능만 빼고 다시 연결합니다."
-                } else {
-                    "모델 호환을 위해 말끝 감지 설정도 기본값으로 두고 다시 연결합니다."
+                when (setupStage) {
+                    1 -> "이 모델이 사진 자동 요청(함수 호출)을 받지 않아 그 기능만 빼고 다시 연결합니다."
+                    2 -> "모델 호환을 위해 말끝 감지 설정도 기본값으로 두고 다시 연결합니다."
+                    else -> "모델이 '생각 끄기(thinkingBudget=0)' 설정을 거부해 그것도 빼고 다시 연결합니다."
                 }
             )
             shutdown(SessionState.IDLE)
