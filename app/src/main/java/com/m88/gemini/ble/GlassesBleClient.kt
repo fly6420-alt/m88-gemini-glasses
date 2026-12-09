@@ -138,6 +138,10 @@ class GlassesBleClient(
     @Volatile
     private var buttonWatchUntil = 0L
 
+    /** 같은 설명불가 신호를 연속으로 알리지 않기 위한 시각 */
+    @Volatile
+    private var lastUnknownNotifyAt = 0L
+
     private val assembler = GlassesProtocol.PacketAssembler()
     private val foundDevices = LinkedHashMap<String, BleDeviceItem>()
 
@@ -922,10 +926,19 @@ class GlassesBleClient(
 
             is M88Pro.Event.Unknown -> {
                 val hex = M88Pro.hex(event.raw)
+                val now = System.currentTimeMillis()
                 if (System.currentTimeMillis() < buttonWatchUntil) {
                     buttonWatchUntil = 0L
+                    lastUnknownNotifyAt = now
                     listener.onGlassesButton(
                         "해석하지 못한 신호 — 버튼일 수 있음 (" + M88Pro.opcodeName(event.opcode) + ")",
+                        hex
+                    )
+                } else if (now - lastUnknownNotifyAt > 10_000L) {
+                    // 버튼을 누를 때만 오는 종류의 알림일 수 있으므로 잡아서 알려 준다.
+                    lastUnknownNotifyAt = now
+                    listener.onGlassesButton(
+                        "알 수 없는 신호 — 버튼일 수 있음 (" + M88Pro.opcodeName(event.opcode) + ")",
                         hex
                     )
                 } else {
