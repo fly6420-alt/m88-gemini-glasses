@@ -10,6 +10,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.m88.gemini.media.GlassesFtp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
@@ -26,9 +27,22 @@ class LocalHotspot(private val context: Context) {
     companion object {
         private const val TAG = "LocalHotspot"
         private const val NEARBY_WIFI = "android.permission.NEARBY_WIFI_DEVICES"
+
+        /** SoftApConfiguration.BAND_2GHZ */
+        private const val BAND_2GHZ = 1
     }
 
     data class Credentials(val ssid: String, val passphrase: String)
+
+    /**
+     * 임시 핫스팟을 연 뒤의 실제 설정 (대화 기록 진단용).
+     * 안경은 2.4GHz 만 되므로, 5GHz 로 열렸는지를 화면에서 바로 알 수 있게 한다.
+     */
+    data class OpenedInfo(
+        val summary: String,
+        /** 2.4GHz 가 아닌 대역(5GHz 등)으로 열렸는지 — 안경이 붙을 수 없는 상태 */
+        val not24Ghz: Boolean
+    )
 
     private val wifiManager =
         context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
@@ -128,6 +142,81 @@ class LocalHotspot(private val context: Context) {
     fun stop() {
         runCatching { reservation?.close() }
         reservation = null
+    }
+
+    /**
+     * 지금 열려 있는 임시 핫스팟의 **실제 대역·채널**과 휴대폰 주소를 한 줄로 만든다.
+     *
+     * `SoftApConfiguration` 은 API 30 부터 있고 `getBand()`/`getChannels()` 는 버전마다
+     * 모양이 달라(채널: API 36 은 SparseIntArray, 그 전은 int) 컴파일 타임에 묶지 않고
+     * 리플렉션으로 읽는다. 읽지 못해도 예외를 내지 않고 "미확인" 으로 남긴다.
+     */
+    fun describeOpenedHotspot(): OpenedInfo {
+        val res = reservation
+            ?: return OpenedInfo("열린 핫스팟 정보 없음", false)
+        val cfg = runCatching {
+            res.javaClass.getMethod("getSoftApConfiguration").invoke(res)
+        }.getOrNull()
+        val bandBits = cfg?.let { config ->
+            runCatching {
+                config.javaClass.getMethod("getBand").invoke(config) as Int
+            }.getOrNull()
+        }
+        val channelText = cfg?.let { softApChannelText(it) }
+        val prefixes = runCatching { GlassesFtp.localPrefixesDetailed() }.getOrDefault(emptyList())
+        val hotspotPrefixes = prefixes.filter { it.isHotspot }.map { it.label }
+        val shown = if (hotspotPrefixes.isNotEmpty()) hotspotPrefixes else prefixes.map { it.label }
+
+        val parts = ArrayList<String>()
+        parts += if (bandBits != null) "대역 ${bandText(bandBits)}" else "대역 미확인(안드로이드 10 이하)"
+        channelText?.let { parts += "채널 $it" }
+        if (bandBits != null) {
+            parts += if (bandBits and BAND_2GHZ != 0) {
+                "안경(2.4GHz) 붙을 수 있음"
+            } else {
+                "안경(2.4GHz) 붙을 수 없음"
+            }
+        }
+        if (shown.isNotEmpty()) parts += "휴대폰 ${shown.joinToString(",")}"
+        val not24 = bandBits != null && (bandBits and BAND_2GHZ) == 0
+        return OpenedInfo(parts.joinToString(" · "), not24)
+    }
+
+    /** SoftApConfiguration.getChannels()/getChannel() 리플렉션 — 채널 표시용 */
+    private fun softApChannelText(cfg: Any): String? {
+        runCatching {
+            val channels = cfg.javaClass.getMethod("getChannels").invoke(cfg)
+            when (channels) {
+                is android.util.SparseIntArray -> {
+                    if (channels.size() > 0) {
+                        return (0 until channels.size()).joinToString(",") { i ->
+                            val band = bandText(channels.keyAt(i)).substringBefore('(')
+                            "$band ${channels.valueAt(i)}"
+                        }
+                    }
+                }
+                is IntArray -> if (channels.isNotEmpty()) return channels.joinToString(",")
+                is Collection<*> -> if (channels.isNotEmpty()) {
+                    return channels.joinToString(",") { it.toString() }
+                }
+            }
+        }
+        runCatching {
+            val channel = cfg.javaClass.getMethod("getChannel").invoke(cfg) as Int
+            if (channel > 0) return channel.toString()
+        }
+        return null
+    }
+
+    /** SoftApConfiguration 의 대역 플래그(1=2.4GHz, 2=5GHz, 4=6GHz, 8=60GHz)를 사람이 읽는 문장으로 */
+    private fun bandText(bits: Int): String {
+        val names = ArrayList<String>()
+        if (bits and 1 != 0) names += "2.4GHz"
+        if (bits and 2 != 0) names += "5GHz"
+        if (bits and 4 != 0) names += "6GHz"
+        if (bits and 8 != 0) names += "60GHz"
+        val label = if (names.isEmpty()) "알 수 없음" else names.joinToString("/")
+        return "$label($bits)"
     }
 
     private fun failureText(reason: Int): String = when (reason) {

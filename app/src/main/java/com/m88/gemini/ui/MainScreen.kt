@@ -852,7 +852,10 @@ fun MainScreen(viewModel: MainViewModel) {
             PhotoImportCard(
                 state = state,
                 onImport = { startPhotoImport() },
-                onToggleAuto = { viewModel.setAutoImportPhotos(it) }
+                onToggleAuto = { viewModel.setAutoImportPhotos(it) },
+                onToggleCustomHotspot = { viewModel.setUseCustomHotspot(it) },
+                onCustomHotspotSsid = { viewModel.setCustomHotspotSsid(it) },
+                onCustomHotspotPassword = { viewModel.setCustomHotspotPassword(it) }
             )
 
             Spacer(Modifier.height(10.dp))
@@ -1343,8 +1346,16 @@ private fun StatusCard(
 private fun PhotoImportCard(
     state: UiState,
     onImport: () -> Unit,
-    onToggleAuto: (Boolean) -> Unit
+    onToggleAuto: (Boolean) -> Unit,
+    onToggleCustomHotspot: (Boolean) -> Unit,
+    onCustomHotspotSsid: (String) -> Unit,
+    onCustomHotspotPassword: (String) -> Unit
 ) {
+    // 입력 칸은 접어 둔다 (안 쓰는 사람에게 글자·비밀번호 칸이 늘 보이면 목록이 지저분해진다).
+    // 켜져 있거나 이름이 저장돼 있으면 펼친 채로 시작한다.
+    var hotspotExpanded by rememberSaveable {
+        mutableStateOf(state.useCustomHotspot || state.customHotspotSsid.isNotBlank())
+    }
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = MaterialTheme.colorScheme.surface,
@@ -1400,6 +1411,72 @@ private fun PhotoImportCard(
                 Switch(
                     checked = state.autoImportPhotos,
                     onCheckedChange = onToggleAuto
+                )
+            }
+
+            Spacer(Modifier.height(8.dp))
+            HorizontalDivider()
+            Spacer(Modifier.height(4.dp))
+
+            // ------------------------------------------------ 저장한 2.4GHz 핫스팟 직접 지정
+            TextButton(
+                onClick = { hotspotExpanded = !hotspotExpanded },
+                contentPadding = PaddingValues(0.dp)
+            ) {
+                Text(
+                    (if (hotspotExpanded) "▾" else "▸") +
+                        " 📶 2.4GHz 모바일 핫스팟 직접 지정 (임시 핫스팟 5GHz 막힘 해결)",
+                    fontSize = 12.sp
+                )
+            }
+            if (hotspotExpanded) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "내 모바일 핫스팟(2.4GHz) 사용",
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                        Text(
+                            if (state.useCustomHotspot && state.customHotspotSsid.isNotBlank()) {
+                                "저장됨: ${state.customHotspotSsid} — 임시 핫스팟을 열지 않고 이 핫스팟으로 붙입니다"
+                            } else {
+                                "끄면 안드로이드 기본 임시 핫스팟을 엽니다 (5GHz 로 열리면 안경이 못 붙습니다)"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = state.useCustomHotspot,
+                        onCheckedChange = onToggleCustomHotspot
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                OutlinedTextField(
+                    value = state.customHotspotSsid,
+                    onValueChange = onCustomHotspotSsid,
+                    label = { Text("핫스팟 이름(SSID)", fontSize = 12.sp) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    textStyle = MaterialTheme.typography.bodySmall
+                )
+                Spacer(Modifier.height(6.dp))
+                OutlinedTextField(
+                    value = state.customHotspotPassword,
+                    onValueChange = onCustomHotspotPassword,
+                    label = { Text("핫스팟 비밀번호", fontSize = 12.sp) },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    modifier = Modifier.fillMaxWidth(),
+                    textStyle = MaterialTheme.typography.bodySmall
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "폰 설정 > 모바일 핫스팟에서 대역을 2.4GHz로 켜 두고 이름·비밀번호를 한 번만 저장하면 " +
+                        "안경이 바로 붙습니다.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         }

@@ -30,36 +30,86 @@ class GlassesFtp private constructor(
         private const val TAG = "GlassesFtp"
 
         /**
+         * 안드로이드가 테더링/모바일 핫스팟에 쓰는 기본 대역.
+         * 사용자가 켜 둔 2.4GHz 핫스팟을 쓸 때는 인터페이스 열거(ownHotspotPrefixes)가
+         * ap 인터페이스를 놓치는 기기가 있어 이 대역들을 마지막 수단으로 함께 훑는다.
+         */
+        val TETHER_PREFIXES: List<String> = listOf(
+            "192.168.43",   // AOSP 기본 테더링 (안드로이드 폰 대다수)
+            "192.168.48",   // 삼성 등에서 쓰는 대역 (2026-12-10 실물 로그의 게이트웨이)
+            "192.168.137",  // 윈도우 인터넷 공유·일부 제조사
+            "192.168.165"
+        )
+
+        /**
          * 안경이 IP 를 알려 오지 않거나 알려 준 IP 가 쓸 수 없을 때의 마지막 수단.
          *
          * 휴대폰이 방금 연 핫스팟(예: 192.168.48.1/24) 은 안경 한 대만 붙어 있는 우리망이다.
          * 그래서 .2~.254 를 여러 개씩 동시에 접속해 FTP(21) 인사를 `220` 으로 돌려주는 호스트를 찾는다.
          * (한 번에 하나씩 250ms 로 훑으면 1분이 넘게 걸려 실제로는 못 찾던 것을 병렬로 바꿨다)
          *
+         * 대역은 **하나씩 차례로** 훑는다 — 힌트 대역에서 찾으면 나머지 대역은 건너뛴다.
+         *
          * @param hintPrefix 안경이 `54 04` 로 알려 준 서브넷(예: `192.168.48`).
          *   주어지면 **가장 먼저** 훑는다 — 안드로이드 17·삼성 기기에서 `NetworkInterface` 열거가
          *   핫스팟 인터페이스를 놓쳐도 이 대역은 확실히 훑을 수 있다.
+         * @param extraPrefixes 휴대폰 인터페이스에 안 잡히는 테더링 대역([TETHER_PREFIXES]).
+         * @param onNote 사용자 화면(대화 기록)에 남길 짧은 진행 문장.
          */
         fun findGlassesHost(
             timeoutMs: Int = 300,
             poolSize: Int = 48,
-            hintPrefix: String? = null
+            hintPrefix: String? = null,
+            extraPrefixes: List<String> = emptyList(),
+            onNote: ((String) -> Unit)? = null
         ): String? {
+            val prefixes = candidatePrefixes(hintPrefix, extraPrefixes)
+            if (prefixes.isEmpty()) {
+                Log.d(TAG, "FTP 탐색 대역이 없습니다")
+                onNote?.invoke("FTP 탐색: 훑을 대역 없음(휴대폰 로컬 주소를 찾지 못함)")
+                return null
+            }
+            Log.d(TAG, "FTP 탐색 대역: " + prefixes.joinToString())
+            val scanned = ArrayList<String>()
+            for (prefix in prefixes) {
+                scanned.add(prefix)
+                val host = scanPrefix(prefix, timeoutMs, poolSize)
+                if (host != null) {
+                    Log.d(TAG, "FTP 호스트 발견: $host")
+                    onNote?.invoke("FTP 탐색 ${scanned.joinToString()} → $host 발견")
+                    return host
+                }
+            }
+            Log.d(TAG, "FTP 호스트를 찾지 못했습니다")
+            onNote?.invoke("FTP 탐색 ${scanned.joinToString()} → 안경 없음")
+            return null
+        }
+
+        /**
+         * 훑을 대역 순서: 안경이 알려 준 힌트 → 휴대폰 인터페이스 주소 → 테더링 기본 대역.
+         * 중복은 지우고 등장 순서를 지킨다.
+         */
+        fun candidatePrefixes(
+            hintPrefix: String? = null,
+            extraPrefixes: List<String> = emptyList()
+        ): List<String> {
             val prefixes = LinkedHashSet<String>()
-            // 힌트 서브넷을 최우선으로 — 안경이 알려 준 대역이 실제로 안경이 붙은 망이다.
             hintPrefix?.trim()?.takeIf { it.isNotEmpty() }?.let { prefixes.add(it) }
             prefixes.addAll(ownHotspotPrefixes())
-            if (prefixes.isEmpty()) return null
-            Log.d(TAG, "FTP 탐색 대역: " + prefixes.joinToString())
-            val candidates = ArrayList<String>()
-            for (prefix in prefixes) {
-                for (host in 2..254) candidates.add("$prefix.$host")
+            for (prefix in extraPrefixes) {
+                prefix.trim().takeIf { it.isNotEmpty() }?.let { prefixes.add(it) }
             }
+            return prefixes.toList()
+        }
+
+        /** 한 대역(`prefix`.2~254)을 병렬로 훑어 FTP(21) 인사를 돌려주는 호스트를 찾는다. */
+        private fun scanPrefix(prefix: String, timeoutMs: Int, poolSize: Int): String? {
             val found = java.util.concurrent.atomic.AtomicReference<String?>(null)
             val pool = java.util.concurrent.Executors.newFixedThreadPool(poolSize)
-            val remaining = java.util.concurrent.atomic.AtomicInteger(candidates.size)
+            val remaining = java.util.concurrent.atomic.AtomicInteger(253)
             try {
-                for (ip in candidates) {
+                for (host in 2..254) {
+                    val ip = "$prefix.$host"
                     pool.execute {
                         try {
                             if (found.get() == null && probeFtp(ip, timeoutMs)) {
@@ -70,20 +120,19 @@ class GlassesFtp private constructor(
                         }
                     }
                 }
-                // 가장 빠른 응답을 먼저 받기 위해 조금씩 기다린다 (전체 .2~.254 / 48개 동시 ≈ 4~6초).
-                val deadline = System.currentTimeMillis() + 12_000L
+                // 그 대역에서 가장 빠른 응답을 먼저 받기 위해 조금씩 기다린다
+                // (.2~.254 / 48개 동시 ≈ 2~4초, 응답이 없으면 8초에서 포기)
+                val deadline = System.currentTimeMillis() + 8_000L
                 while (System.currentTimeMillis() < deadline && found.get() == null) {
                     if (remaining.get() <= 0) break
-                    Thread.sleep(50L)
+                    Thread.sleep(40L)
                 }
             } catch (e: InterruptedException) {
                 Thread.currentThread().interrupt()
             } finally {
                 pool.shutdownNow()
             }
-            val host = found.get()
-            if (host != null) Log.d(TAG, "FTP 호스트 발견: $host") else Log.d(TAG, "FTP 호스트를 찾지 못했습니다")
-            return host
+            return found.get()
         }
 
         /** 그 주소가 안경 FTP 서버인지 (220 인사 확인) */
@@ -118,14 +167,40 @@ class GlassesFtp private constructor(
          * 휴대폰이 가진 사설 주소 앞 세 자리. 핫스팟(ap·wlan) 인터페이스를 먼저 둔다.
          * (모바일 데이터 10.x/172.x 대역을 먼저 훑으면 엉뚱한 호스트를 찾을 수 있다)
          */
-        private fun ownHotspotPrefixes(): List<String> {
+        private fun ownHotspotPrefixes(): List<String> = localPrefixesDetailed().map { it.prefix }
+
+        /** 휴대폰의 로컬 주소 하나 — 어느 인터페이스(핫스팟인지)에서 왔는지를 함께 보관한다. */
+        data class LocalPrefix(
+            val prefix: String,
+            val address: String,
+            val iface: String,
+            val isHotspot: Boolean
+        ) {
+            /** 화면용 표기: `192.168.43.1(ap0)` */
+            val label: String get() = if (iface.isBlank()) address else "$address($iface)"
+        }
+
+        /**
+         * 휴대폰의 로컬 대역과 인터페이스 이름 목록.
+         *
+         * 핫스팟 판별: 인터페이스 이름(ap·softap·swlan 등)이거나, 주소가 `…​.1`(게이트웨이)인 경우.
+         * 폰이 핫스팟을 열면 그 인터페이스 주소는 항상 x.x.x.1 이다.
+         * 이 판별로 "핫스팟이 꺼져 있는데 저장한 핫스팟으로 붙이려 한다" 를 화면에 알려 준다.
+         */
+        fun localPrefixesDetailed(): List<LocalPrefix> {
             val hotspot = LinkedHashSet<String>()
+            val hotspotNamed = HashMap<String, String>()
             val others = LinkedHashSet<String>()
+            val otherNamed = HashMap<String, String>()
+            val addressOf = HashMap<String, String>()
             runCatching {
                 for (nif in java.net.NetworkInterface.getNetworkInterfaces()) {
                     if (!nif.isUp || nif.isLoopback) continue
                     val name = nif.name.lowercase(Locale.US)
                     if (name.startsWith("rmnet") || name.startsWith("ccmni")) continue
+                    val hotspotByName = name.startsWith("ap") || name.startsWith("softap") ||
+                        name.startsWith("swlan") || name.startsWith("wlan1") ||
+                        name.contains("p2p") || name.contains("softap")
                     for (addr in nif.inetAddresses) {
                         val host = addr.hostAddress ?: continue
                         if (!(host.startsWith("192.168.") || host.startsWith("10.") ||
@@ -134,18 +209,35 @@ class GlassesFtp private constructor(
                             continue
                         }
                         val prefix = host.substringBeforeLast('.')
-                        if (name.contains("ap") || name.contains("wlan") || name.contains("wifi") ||
-                            name.contains("p2p") || name.contains("softap")
-                        ) {
+                        addressOf.putIfAbsent(prefix, host)
+                        if (hotspotByName || host.endsWith(".1")) {
                             hotspot.add(prefix)
+                            hotspotNamed[prefix] = nif.name
                         } else {
                             others.add(prefix)
+                            otherNamed[prefix] = nif.name
                         }
                     }
                 }
             }
-            return (hotspot + others).toList()
+            val out = ArrayList<LocalPrefix>()
+            for (prefix in hotspot + others) {
+                val hotspotName = hotspotNamed[prefix]
+                out.add(
+                    LocalPrefix(
+                        prefix = prefix,
+                        address = addressOf[prefix].orEmpty(),
+                        iface = hotspotName ?: otherNamed[prefix].orEmpty(),
+                        isHotspot = hotspotName != null
+                    )
+                )
+            }
+            return out
         }
+
+        /** 로컬 대역을 화면용 한 줄로: `192.168.43.1(ap0), 10.1.2.7(wlan0)` */
+        fun describeLocalPrefixes(): String =
+            localPrefixesDetailed().joinToString(", ") { it.label }
 
         fun open(
             host: String,

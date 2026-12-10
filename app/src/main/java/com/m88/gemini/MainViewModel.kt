@@ -111,6 +111,15 @@ data class UiState(
     val autoPhoto: Boolean = true,
     /** 안경 버튼으로 찍은 사진을 Wi-Fi 로 안경에서 직접 가져올지 */
     val autoImportPhotos: Boolean = true,
+    /**
+     * 사진 가져오기에 **사용자가 켜 둔 2.4GHz 모바일 핫스팟**을 쓸지.
+     * 안드로이드 기본 임시 핫스팟(LocalOnlyHotspot)은 휴대폰에 따라 5GHz 로 열려
+     * 2.4GHz 전용인 안경이 붙지 못한다. 그때 이 값을 켜고 SSID·비밀번호를 저장하면
+     * 앱은 임시 핫스팟을 열지 않고 그 핫스팟 정보를 안경에 그대로 보낸다.
+     */
+    val useCustomHotspot: Boolean = false,
+    val customHotspotSsid: String = "",
+    val customHotspotPassword: String = "",
     /** 안경 사진을 가져오는 중인지 */
     val photoImporting: Boolean = false,
     /** 사진 가져오기 진행 상황 (화면 표시용) */
@@ -164,6 +173,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         private const val KEY_ECHO_GUARD = "echo_guard"
         private const val KEY_AUTO_PHOTO = "auto_photo"
         private const val KEY_AUTO_IMPORT = "auto_import_photos"
+        private const val KEY_USE_CUSTOM_HOTSPOT = "use_custom_hotspot"
+        private const val KEY_CUSTOM_HOTSPOT_SSID = "custom_hotspot_ssid"
+        private const val KEY_CUSTOM_HOTSPOT_PASSWORD = "custom_hotspot_password"
         private const val KEY_IMPORTED_FILES = "imported_glasses_files"
         private const val KEY_WAKE_WORD = "wake_word"
         private const val KEY_MODE = "assistant_mode"
@@ -266,6 +278,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 이번 가져오기에서 안경이 `54 04`(상태 1 포함)를 한 번이라도 보냈는지 */
     private var wifiStateReported = false
+
+    /** 이번 가져오기에서 `54 04` 가 온 횟수 — 다시 오는지 대화 기록에 남긴다 */
+    private var wifiReportCount = 0
 
     /** 휴대폰 임시 핫스팟 */
     private val hotspot = LocalHotspot(app)
@@ -385,6 +400,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             customPrompt = prefs.getString(KEY_CUSTOM_PROMPT, "").orEmpty(),
             autoPhoto = prefs.getBoolean(KEY_AUTO_PHOTO, true),
             autoImportPhotos = prefs.getBoolean(KEY_AUTO_IMPORT, true),
+            useCustomHotspot = prefs.getBoolean(KEY_USE_CUSTOM_HOTSPOT, false),
+            customHotspotSsid = prefs.getString(KEY_CUSTOM_HOTSPOT_SSID, "").orEmpty(),
+            customHotspotPassword = prefs.getString(KEY_CUSTOM_HOTSPOT_PASSWORD, "").orEmpty(),
             wakeWordEnabled = prefs.getBoolean(KEY_WAKE_WORD, true),
             voiceTrigger = prefs.getBoolean(KEY_VOICE_TRIGGER, false),
             mode = runCatching {
@@ -1498,22 +1516,36 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             )
             return
         }
-        refreshWifiPermission()
-        val missing = hotspot.missingPermissions()
-        if (missing.isNotEmpty()) {
+        // 사용자가 켜 둔 2.4GHz 모바일 핫스팟을 쓰는 경우에는 임시 핫스팟을 열지 않으므로
+        // 핫스팟 권한도 필요 없다 (권한이 막혀 있어도 저장한 핫스팟으로는 가져올 수 있다).
+        val customSsid = state.customHotspotSsid.trim()
+        val useCustom = state.useCustomHotspot && customSsid.isNotEmpty()
+        if (state.useCustomHotspot && customSsid.isEmpty()) {
             appendLog(
                 "안내",
-                if (missing.contains("android.permission.NEARBY_WIFI_DEVICES")) {
-                    "사진을 가져오려면 '근처 Wi-Fi 기기' 권한이 필요합니다. 화면의 안내를 눌러 허용해 주세요."
-                } else {
-                    "사진을 가져오려면 위치 권한이 필요합니다(안드로이드 12 이하 핫스팟). 설정 > 앱 > M88 제미나이 > 권한에서 허용해 주세요."
-                }
+                "'내 모바일 핫스팟(2.4GHz) 사용' 이 켜져 있는데 핫스팟 이름(SSID)이 비어 있어 " +
+                    "임시 핫스팟으로 가져옵니다. 이름·비밀번호를 한 번 저장해 두면 다음부터 바로 붙습니다."
             )
-            return
         }
-        if (!hotspot.isSupported()) {
-            appendLog("안내", "이 휴대폰에서는 앱이 임시 핫스팟을 열 수 없습니다.")
-            return
+        refreshWifiPermission()
+        if (!useCustom) {
+            val missing = hotspot.missingPermissions()
+            if (missing.isNotEmpty()) {
+                appendLog(
+                    "안내",
+                    if (missing.contains("android.permission.NEARBY_WIFI_DEVICES")) {
+                        "사진을 가져오려면 '근처 Wi-Fi 기기' 권한이 필요합니다. 화면의 안내를 눌러 허용해 주세요. " +
+                            "(권한을 주기 싫으면 '📶 2.4GHz 모바일 핫스팟 직접 지정' 을 켜고, 폰 설정에서 2.4GHz 핫스팟을 켜 두면 됩니다)"
+                    } else {
+                        "사진을 가져오려면 위치 권한이 필요합니다(안드로이드 12 이하 핫스팟). 설정 > 앱 > M88 제미나이 > 권한에서 허용해 주세요."
+                    }
+                )
+                return
+            }
+            if (!hotspot.isSupported()) {
+                appendLog("안내", "이 휴대폰에서는 앱이 임시 핫스팟을 열 수 없습니다.")
+                return
+            }
         }
 
         state = state.copy(photoImporting = true, photoImportStatus = "안경 Wi-Fi 준비 중…")
@@ -1527,14 +1559,40 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             // 핫스팟을 열지 못했는데 끄기를 보내면 안경이 계속 쓰고 있는 Wi-Fi 를 꺼 버린다.
             var wifiTurnedOn = false
             try {
-                step("휴대폰 임시 핫스팟을 엽니다…")
-                val hotspotResult = withContext(Dispatchers.IO) { hotspot.start() }
-                val credentials = hotspotResult.getOrElse { error ->
-                    step("핫스팟을 열지 못했습니다: ${error.message}")
-                    appendLog("오류", "휴대폰 핫스팟을 열지 못했습니다: ${error.message}")
-                    return@launch
+                val credentials: LocalHotspot.Credentials
+                if (useCustom) {
+                    // 안드로이드가 정하는 임시 핫스팟(5GHz 로 열릴 수 있음) 대신,
+                    // 사용자가 폰 설정에서 2.4GHz 로 켜 둔 핫스팟 정보를 그대로 안경에 보낸다.
+                    credentials = LocalHotspot.Credentials(customSsid, state.customHotspotPassword)
+                    step("저장한 2.4GHz 핫스팟 '${credentials.ssid}' 에 붙입니다…")
+                    appendLog(
+                        "시스템",
+                        "📶 저장한 2.4GHz 모바일 핫스팟 '${credentials.ssid}' 로 안경을 붙입니다 " +
+                            "(임시 핫스팟은 열지 않습니다)."
+                    )
+                    logLocalNetworkDiagnostics()
+                } else {
+                    step("휴대폰 임시 핫스팟을 엽니다…")
+                    val hotspotResult = withContext(Dispatchers.IO) { hotspot.start() }
+                    credentials = hotspotResult.getOrElse { error ->
+                        step("핫스팟을 열지 못했습니다: ${error.message}")
+                        appendLog("오류", "휴대폰 핫스팟을 열지 못했습니다: ${error.message}")
+                        return@launch
+                    }
+                    step("핫스팟 열림 (${credentials.ssid})")
+                    // 진단: 실제로 열린 대역(2.4GHz/5GHz)·채널·휴대폰 주소를 대화 기록에 남긴다.
+                    // (안경은 2.4GHz 전용이라 5GHz 로 열리면 끝까지 못 붙는다 — 화면에서 바로 알 수 있게)
+                    val info = withContext(Dispatchers.IO) { hotspot.describeOpenedHotspot() }
+                    appendLog("안경", "📶 임시 핫스팟 진단: ${info.summary}")
+                    if (info.not24Ghz) {
+                        appendLog(
+                            "안내",
+                            "이 휴대폰이 2.4GHz 가 아닌 대역으로 임시 핫스팟을 열었습니다(안경은 2.4GHz 전용). " +
+                                "그래도 계속 찾아봅니다. 계속 실패하면 '📶 2.4GHz 모바일 핫스팟 직접 지정' 을 켜고 " +
+                                "폰 설정 > 모바일 핫스팟에서 대역을 2.4GHz 로 켜 두세요."
+                        )
+                    }
                 }
-                step("핫스팟 열림 (${credentials.ssid})")
 
                 step("안경에 Wi-Fi 정보를 보냅니다…")
                 // SSID·비밀번호는 한 글자씩 나눈 여러 프레임이다. BLE 는 한 번에 하나만 처리하므로
@@ -1556,8 +1614,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 // 예전 코드는 상태 1 에서 대기를 끝내 버려 안경이 FTP 를 열기도 전에 포기했다.
                 // 이제는 **쓸 수 있는 안경 IP**(상태 2, 휴대폰 주소가 아님)만 대기를 끝낸다.
                 wifiStateReported = false
+                wifiReportCount = 0
                 lastReportedSubnetPrefix = null
                 var reported = awaitWifiIp(12_000L)
+                appendLog(
+                    "안경",
+                    "54 04 대기(12초): 상태 보고 ${wifiReportCount}회 · 힌트 대역 " +
+                        (lastReportedSubnetPrefix ?: "없음")
+                )
                 if (reported == null && !wifiStateReported) {
                     // `54 04` 자체가 한 번도 안 왔다 — 안경이 접속 정보를 잊었을 수 있으니
                     // Wi-Fi 켜기만이 아니라 자격증명부터 다시 보낸다.
@@ -1573,7 +1637,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     )
                     wifiTurnedOn = true
                     reported = awaitWifiIp(12_000L)
+                    appendLog(
+                        "안경",
+                        "54 04 다시 대기(12초): 상태 보고 ${wifiReportCount}회 · 힌트 대역 " +
+                            (lastReportedSubnetPrefix ?: "없음")
+                    )
                 }
+                // 안경이 IP 를 알려 주지 않을 때 훑을 대역. 저장한 2.4GHz 핫스팟을 쓰는 경우에는
+                // 안드로이드 테더링 기본 대역까지 함께 훑는다(인터페이스 열거가 놓쳐도 찾도록).
+                val extraPrefixes =
+                    if (useCustom) GlassesFtp.TETHER_PREFIXES else emptyList()
                 var ip: String? = reported
                 if (ip == null) {
                     // 상태 1(접속 중)은 받았는데 `54 04 02` 가 끝내 안 오는 펌웨어를 대비한다.
@@ -1581,11 +1654,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     // 안경이 DHCP 로 IP 를 받은 뒤 FTP 서버를 여는 데 몇 초 걸리므로,
                     // 2초 간격으로 최대 4번 다시 찾는다 (탐색 자체는 힌트 서브넷을 우선 훑는다).
                     step("안경이 IP를 알려 주지 않아 핫스팟 안에서 FTP를 찾습니다…")
-                    ip = findGlassesHostRetrying(attempts = 4, intervalMs = 2_000L)
+                    ip = findGlassesHostRetrying(
+                        attempts = 4,
+                        intervalMs = 2_000L,
+                        extraPrefixes = extraPrefixes
+                    )
                 }
                 if (ip == null) {
-                    resultText = "안경이 핫스팟에 붙지 않았습니다. 안경 전원을 켜 둔 채 다시 시도해 주세요. " +
-                        "(휴대폰이 5GHz 핫스팟만 열면 안경이 못 붙습니다)"
+                    resultText = if (useCustom) {
+                        "안경이 핫스팟 '${customSsid}' 에 붙지 않았습니다. 안경 전원을 켜 둔 채, 폰 설정 > " +
+                            "모바일 핫스팟이 켜져 있고 대역이 2.4GHz 인지 그리고 저장한 이름·비밀번호가 맞는지 " +
+                            "확인해 주세요."
+                    } else {
+                        "안경이 핫스팟에 붙지 않았습니다. 안경 전원을 켜 둔 채 다시 시도해 주세요. " +
+                            "(휴대폰이 5GHz 핫스팟만 열면 안경이 못 붙습니다 — '📶 2.4GHz 모바일 핫스팟 직접 지정' 을 켜 보세요)"
+                    }
                     appendLog("안내", resultText)
                     return@launch
                 }
@@ -1600,7 +1683,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     // IP 는 받았는데 FTP 가 거부된 경우, 핫스팟 안에서 한 번 더 찾아 본다.
                     step("FTP 접속 실패 — 안경 주소를 다시 찾아봅니다…")
                     val retryHost = withContext(Dispatchers.IO) {
-                        GlassesFtp.findGlassesHost(hintPrefix = lastReportedSubnetPrefix)
+                        GlassesFtp.findGlassesHost(
+                            hintPrefix = lastReportedSubnetPrefix,
+                            extraPrefixes = extraPrefixes,
+                            onNote = { note -> appendLog("안경", note) }
+                        )
                     }
                     if (retryHost != null) {
                         ip = retryHost
@@ -1710,6 +1797,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         // 이때 대기를 끝내면 안경이 DHCP·FTP 를 올리기도 전에 포기하게 된다
         // (08:22:27 에 안경 Wi-Fi 를 꺼 버린 원인). 쓸 수 있는 안경 IP 는 `54 04 02 <안경 IP>` 로 온다.
         wifiStateReported = true
+        wifiReportCount += 1
         // 어느 상태든 알려 준 서브넷은 기억해 둔다 — `54 04 02` 가 안 와도 이 대역을 훑어 찾는다.
         if (ip != null) {
             val prefix = ip.substringBeforeLast('.', "")
@@ -1741,12 +1829,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      */
     private suspend fun findGlassesHostRetrying(
         attempts: Int = 4,
-        intervalMs: Long = 2_000L
+        intervalMs: Long = 2_000L,
+        extraPrefixes: List<String> = emptyList()
     ): String? = withContext(Dispatchers.IO) {
         var host: String? = null
         for (attempt in 1..attempts) {
             if (attempt > 1) delay(intervalMs)
-            host = GlassesFtp.findGlassesHost(hintPrefix = lastReportedSubnetPrefix)
+            host = GlassesFtp.findGlassesHost(
+                hintPrefix = lastReportedSubnetPrefix,
+                extraPrefixes = extraPrefixes,
+                onNote = { note -> appendLog("안경", "$note (${attempt}/$attempts)") }
+            )
             if (host != null) {
                 Log.d("GlassesPhoto", "안경 FTP 발견 (탐색 $attempt/$attempts)")
                 return@withContext host
@@ -1757,6 +1850,30 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             )
         }
         null
+    }
+
+    /**
+     * 저장한 2.4GHz 핫스팟을 쓸 때, 휴대폰이 지금 어느 대역(인터페이스)에 있는지 대화 기록에 남긴다.
+     * 핫스팟이 꺼져 있으면 안경이 붙을 수 없으므로 화면에서 바로 알 수 있게 경고까지 남긴다.
+     */
+    private suspend fun logLocalNetworkDiagnostics() {
+        val items = withContext(Dispatchers.IO) { GlassesFtp.localPrefixesDetailed() }
+        val text = withContext(Dispatchers.IO) { GlassesFtp.describeLocalPrefixes() }
+        if (items.isEmpty()) {
+            appendLog(
+                "안내",
+                "📶 휴대폰에서 로컬 주소를 찾지 못했습니다 — 폰 설정 > 모바일 핫스팟이 켜져 있는지 확인해 주세요."
+            )
+            return
+        }
+        appendLog("안경", "📶 휴대폰 로컬 대역: $text")
+        if (items.none { it.isHotspot }) {
+            appendLog(
+                "안내",
+                "📶 핫스팟 인터페이스가 보이지 않습니다. 모바일 핫스팟이 꺼져 있으면 안경이 붙을 수 없습니다. " +
+                    "폰 설정 > 모바일 핫스팟에서 대역을 2.4GHz 로 켜 두세요."
+            )
+        }
     }
 
     /** FTP 로 안경의 새 사진만 받아 갤러리에 저장하고, 저장된 Uri 목록을 돌려준다. */
@@ -1833,6 +1950,38 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 "안경 사진 자동 가져오기를 껐습니다. '안경 사진 가져오기' 버튼으로만 가져옵니다."
             }
         )
+    }
+
+    /**
+     * 사진 가져오기에 사용자가 켜 둔 2.4GHz 모바일 핫스팟을 쓸지 정한다.
+     * 임시 핫스팟(LocalOnlyHotspot)이 5GHz 로 열려 안경(2.4GHz 전용)이 못 붙는 경우의 해결 경로다.
+     */
+    fun setUseCustomHotspot(enabled: Boolean) {
+        state = state.copy(useCustomHotspot = enabled)
+        prefs.edit().putBoolean(KEY_USE_CUSTOM_HOTSPOT, enabled).apply()
+        val ssid = state.customHotspotSsid.trim()
+        appendLog(
+            "시스템",
+            when {
+                !enabled -> "사진 가져오기를 다시 임시 핫스팟(안드로이드 기본)으로 엽니다."
+                ssid.isEmpty() ->
+                    "'내 모바일 핫스팟(2.4GHz) 사용' 을 켰습니다. 핫스팟 이름(SSID)과 비밀번호를 넣고 " +
+                        "저장해야 실제로 쓰입니다."
+                else ->
+                    "사진 가져오기에 내 모바일 핫스팟 '${ssid}'(2.4GHz) 을 사용합니다. " +
+                        "폰 설정 > 모바일 핫스팟이 켜져 있어야 합니다."
+            }
+        )
+    }
+
+    fun setCustomHotspotSsid(value: String) {
+        state = state.copy(customHotspotSsid = value)
+        prefs.edit().putString(KEY_CUSTOM_HOTSPOT_SSID, value.trim()).apply()
+    }
+
+    fun setCustomHotspotPassword(value: String) {
+        state = state.copy(customHotspotPassword = value)
+        prefs.edit().putString(KEY_CUSTOM_HOTSPOT_PASSWORD, value).apply()
     }
 
     fun refreshWifiPermission() {
