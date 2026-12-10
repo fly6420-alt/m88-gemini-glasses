@@ -23,7 +23,9 @@ import java.util.Locale
 class GlassesFtp private constructor(
     private val control: Socket,
     private val reader: BufferedReader,
-    private val writer: OutputStream
+    private val writer: OutputStream,
+    /** 안경 AP 에 묶인 소켓 팩토리 (null 이면 기본 라우팅) */
+    private val factory: javax.net.SocketFactory? = null
 ) {
 
     companion object {
@@ -239,19 +241,24 @@ class GlassesFtp private constructor(
         fun describeLocalPrefixes(): String =
             localPrefixesDetailed().joinToString(", ") { it.label }
 
+        /** 소켓 팩토리에 묶인 새 소켓 (팩토리가 없으면 기본 소켓) */
+        private fun newSocket(factory: javax.net.SocketFactory?): Socket =
+            (factory?.createSocket() as? Socket) ?: Socket()
+
         fun open(
             host: String,
             port: Int = 21,
             user: String,
             password: String,
-            timeoutMs: Int = 8_000
+            timeoutMs: Int = 8_000,
+            factory: javax.net.SocketFactory? = null
         ): GlassesFtp {
-            val socket = Socket()
+            val socket = newSocket(factory)
             socket.connect(InetSocketAddress(host, port), timeoutMs)
             socket.soTimeout = timeoutMs
             val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
             val writer = socket.getOutputStream()
-            val ftp = GlassesFtp(socket, reader, writer)
+            val ftp = GlassesFtp(socket, reader, writer, factory)
             ftp.readReply() // 220
             val userReply = ftp.command("USER $user")
             val pass = if (userReply.startsWith("230")) {
@@ -392,6 +399,9 @@ class GlassesFtp private constructor(
 
     // ------------------------------------------------------------ 내부
 
+    /** 안경 AP 네트워크에 묶인 소켓을 만든다 (모바일 데이터로 새지 않게). */
+    private fun newSocket(): Socket = newSocket(factory)
+
     private fun openPassive(): Socket {
         val reply = command("PASV")
         if (!reply.startsWith("227")) throw FtpError("PASV 거부: $reply")
@@ -404,7 +414,7 @@ class GlassesFtp private constructor(
         if (numbers.size < 6) throw FtpError("PASV 주소가 이상합니다: $reply")
         val host = numbers.take(4).joinToString(".")
         val port = numbers[4] * 256 + numbers[5]
-        val socket = Socket()
+        val socket = newSocket()
         socket.connect(InetSocketAddress(host, port), 8_000)
         socket.soTimeout = 15_000
         return socket

@@ -41,6 +41,7 @@ import com.m88.gemini.util.ConversationStore
 import com.m88.gemini.util.ImageUtils
 import com.m88.gemini.util.MediaStoreUtils
 import com.m88.gemini.wifi.LocalHotspot
+import com.m88.gemini.wifi.GlassesAp
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -282,8 +283,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** 이번 가져오기에서 `54 04` 가 온 횟수 — 다시 오는지 대화 기록에 남긴다 */
     private var wifiReportCount = 0
 
+    /** 안경 AP 모드: `54 04` 가 알려 준 주소를 상태와 상관없이 받아들인다 */
+    private var acceptApWifiIp = false
+
     /** 휴대폰 임시 핫스팟 */
     private val hotspot = LocalHotspot(app)
+
+    /** 안경이 연 Wi-Fi AP 에 휴대폰이 직접 붙는 접속기 */
+    private val glassesAp = GlassesAp(app)
 
     private var player: PcmPlayer? = null
     private var recorder: PcmRecorder? = null
@@ -1516,6 +1523,40 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             )
             return
         }
+        refreshWifiPermission()
+        val missingAp = glassesAp.missingPermissions()
+        if (missingAp.isNotEmpty()) {
+            appendLog(
+                "안내",
+                if (missingAp.contains("android.permission.NEARBY_WIFI_DEVICES")) {
+                    "사진을 가져오려면 '근처 Wi-Fi 기기' 권한이 필요합니다. 화면의 안내를 눌러 허용해 주세요."
+                } else {
+                    "사진을 가져오려면 위치 권한이 필요합니다. 설정 > 앱 > M88 제미나이 > 권한에서 허용해 주세요."
+                }
+            )
+            return
+        }
+        // 공식 앱(Wheatpro)과 같은 순서로 먼저 시도한다:
+        //   54 13 01(안경 AP 켜기) → 54 04 로 안경 주소 → 휴대폰이 안경 AP 에 접속 → FTP 다운로드
+        // 안경 AP 접속이 안 되면 예전의 휴대폰 핫스팟 방식으로 폴백한다.
+        viewModelScope.launch {
+            val done = runCatching { importViaGlassesAp(auto) }
+                .onFailure { appendLog("안경", "안경 Wi-Fi(AP) 방식 실패: ${it.message}") }
+                .getOrDefault(false)
+            if (!done) {
+                runCatching { glassesAp.release() }
+                acceptApWifiIp = false
+                appendLog(
+                    "안내",
+                    "안경 Wi-Fi(AP)로 가져오지 못해 휴대폰 핫스팟 방식으로 다시 시도합니다."
+                )
+                importGlassesViaHotspot(auto)
+            }
+        }
+    }
+
+    /** 예전 방식: 휴대폰 핫스팟을 열고 안경이 그 핫스팟에 붙기를 기다린다 (폴백). */
+    private fun importGlassesViaHotspot(auto: Boolean = false) {
         // 사용자가 켜 둔 2.4GHz 모바일 핫스팟을 쓰는 경우에는 임시 핫스팟을 열지 않으므로
         // 핫스팟 권한도 필요 없다 (권한이 막혀 있어도 저장한 핫스팟으로는 가져올 수 있다).
         val customSsid = state.customHotspotSsid.trim()
@@ -1719,30 +1760,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 resultText = "사진 ${downloaded.size}장 저장 완료"
 
                 // fetchNewPhotos 는 오래된 것부터 받으므로, 가장 최근 사진은 마지막 항목이다.
-                val newest = downloaded.lastOrNull()
-                if (newest != null) {
-                    // 갤러리 감시가 같은 사진을 또 설명하지 않게 잠깐 잠근다.
-                    lastAutoPhotoAt = System.currentTimeMillis()
-                    if (state.session == SessionState.LIVE) {
-                        if (state.engine == EngineMode.REST) {
-                            askRestWithPhoto(newest, AUTO_PHOTO_PROMPT)
-                        } else {
-                            sendPhoto(newest, GLASSES_PHOTO_PROMPT)
-                        }
-                    } else if (state.apiKey.trim().isNotEmpty()) {
-                        // 대화를 켜지 않아도 바로 설명한다 (TTS 로 읽어 준다).
-                        lastPendingPhotoUri = null
-                        appendLog("시스템", "📷 대기 중이지만 방금 찍은 사진을 바로 설명합니다.")
-                        analyzePhotoInStandby(newest)
-                    } else {
-                        lastPendingPhotoUri = newest
-                        lastPendingPhotoAt = System.currentTimeMillis()
-                        appendLog(
-                            "안내",
-                            "설명을 들으려면 설정에서 Gemini API 키를 넣어 주세요. '대화 시작' 을 누르면 이 사진을 설명합니다."
-                        )
-                    }
-                }
+                describeImportedPhoto(downloaded)
             } catch (e: Exception) {
                 resultText = "사진을 가져오지 못했습니다: ${e.message}"
                 appendLog("오류", resultText)
@@ -1774,6 +1792,185 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     appendLog("안내", "사진을 못 가져왔습니다. 안경 전원과 'BLE 수신 패킷 로그'를 확인해 주세요.")
                 }
             }
+        }
+    }
+
+    /**
+     * 공식 앱(`Wheatpro`)과 같은 방식 — **휴대폰이 안경의 Wi-Fi AP 에 접속**해 사진을 가져온다.
+     *
+     *  1. `54 05`(사진 개수 조회) + `54 13 01`(안경 AP 켜기)
+     *  2. 안경이 `54 04 01 c0a83001`(상태 1, AP 주소 192.168.48.1)을 보낸다
+     *  3. 휴대폰이 SSID `<기기이름>-<MAC4>` / `12345678` (또는 `_P2P_WIFI` / `123456789`)로 접속
+     *  4. 그 네트워크에 묶인 소켓으로 FTP(21, bk7258/123456)에서 최신 사진 다운로드
+     *  5. `54 07`(다운로드 완료), `54 13 00`(AP 끄기), 접속 해제
+     *
+     * @return 안경 AP 에 접속해 가져오기 단계까지 갔으면 true. 접속 자체를 못 했으면 false(폴백 필요).
+     */
+    private suspend fun importViaGlassesAp(auto: Boolean): Boolean {
+        val bleName = bleClient.lastConnectedName
+        val bleAddress = bleClient.lastConnectedAddress
+        state = state.copy(photoImporting = true, photoImportStatus = "안경 Wi-Fi(AP) 준비 중…")
+        if (!auto) {
+            appendLog("시스템", "📥 안경이 연 Wi-Fi(AP)에 직접 접속해 사진을 가져옵니다…")
+        }
+        var success = false
+        var downloadedCount = 0
+        var wifiTurnedOn = false
+        var reachedGlasses = false
+        try {
+            acceptApWifiIp = true
+            wifiStateReported = false
+            wifiReportCount = 0
+            lastReportedSubnetPrefix = null
+
+            step("안경 Wi-Fi(AP)를 켭니다…")
+            bleClient.sendM88Commands(
+                listOf(
+                    M88Wifi.buildFileCountQuery() to "사진 개수 조회",
+                    M88Wifi.buildWifiSwitch(true) to "안경 Wi-Fi(AP) 켜기"
+                ),
+                withResponse = true,
+                gapMs = 150L
+            )
+            wifiTurnedOn = true
+
+            // 안경이 알려 주는 AP 주소 (실물: 54 04 01 c0a83001 = 192.168.48.1)
+            var reported = awaitWifiIp(6_000L)
+            if (reported == null) reported = awaitWifiIp(4_000L)
+            appendLog(
+                "안경",
+                "54 04(AP) 대기: 보고 ${wifiReportCount}회 · 안경 주소 ${reported ?: "없음"}"
+            )
+
+            step("안경 Wi-Fi(AP)에 접속하는 중…")
+            var joined: GlassesAp.Joined? = runCatching {
+                glassesAp.join(
+                    glassesAp.candidates(bleName, bleAddress),
+                    onNote = { appendLog("안경", it) }
+                )
+            }.onFailure { appendLog("안경", "기본 후보 접속 실패: ${it.message}") }.getOrNull()
+
+            if (joined == null) {
+                // 이름·비밀번호 추측이 빗나갔을 때: 주변 Wi-Fi 를 훑어 안경처럼 생긴 SSID 를 찾는다.
+                step("주변 Wi-Fi에서 안경 AP를 찾는 중…")
+                val scanned = withContext(Dispatchers.IO) {
+                    glassesAp.scanForGlassesSsid(bleName, bleAddress)
+                }
+                if (scanned.isNotEmpty()) {
+                    joined = runCatching {
+                        glassesAp.join(scanned, onNote = { appendLog("안경", it) })
+                    }.onFailure { appendLog("안경", "검색된 후보 접속 실패: ${it.message}") }.getOrNull()
+                }
+            }
+            val ap = joined
+            if (ap == null) {
+                acceptApWifiIp = false
+                appendLog("안내", "안경 Wi-Fi(AP)에 접속하지 못했습니다.")
+                return false
+            }
+            acceptApWifiIp = false
+            reachedGlasses = true
+            appendLog("안경", "안경 Wi-Fi '${ap.ssid}' 접속됨 (게이트웨이 ${ap.gateway ?: "?"})")
+
+            // FTP 주소: 안경이 알려 준 주소 → 접속한 네트워크의 게이트웨이 → 192.168.48.1
+            val hosts = LinkedHashSet<String>()
+            reported?.let { hosts.add(it) }
+            ap.gateway?.let { hosts.add(it) }
+            hosts.add("192.168.48.1")
+            var ip: String? = null
+            for (host in hosts) {
+                if (glassesAp.probeFtp(host, M88Wifi.FTP_PORT, ap.factory)) {
+                    ip = host
+                    break
+                }
+            }
+            if (ip == null) ip = hosts.firstOrNull()
+            if (ip == null) throw IllegalStateException("안경 FTP 주소를 찾지 못했습니다")
+            step("안경 접속됨 (IP $ip)")
+
+            step("안경 사진 목록을 받는 중…")
+            val limit = if (auto) 3 else 10
+            var downloaded = try {
+                withContext(Dispatchers.IO) { fetchNewPhotos(ip, limit, ap.factory) }
+            } catch (e: Exception) {
+                step("FTP 접속 실패 — 다른 주소로 다시 시도합니다…")
+                val alt = hosts.firstOrNull { it != ip && glassesAp.probeFtp(it, M88Wifi.FTP_PORT, ap.factory) }
+                if (alt == null) throw e
+                withContext(Dispatchers.IO) { fetchNewPhotos(alt, limit, ap.factory) }
+            }
+            if (downloaded.isEmpty() && auto) {
+                step("사진이 아직 저장 중일 수 있어 잠시 뒤 다시 확인합니다…")
+                delay(1_500L)
+                val retry = runCatching {
+                    withContext(Dispatchers.IO) { fetchNewPhotos(ip, limit, ap.factory) }
+                }.getOrDefault(emptyList())
+                if (retry.isNotEmpty()) downloaded = retry
+            }
+            success = true
+            downloadedCount = downloaded.size
+            if (downloaded.isEmpty()) {
+                appendLog("시스템", "안경에 새로 가져올 사진이 없습니다.")
+                state = state.copy(photoImportStatus = "새 사진 없음")
+            } else {
+                step("사진 ${downloaded.size}장을 갤러리에 저장했습니다.")
+                appendLog(
+                    "시스템",
+                    "📥 안경 사진 ${downloaded.size}장을 갤러리(DCIM/M88글래스)에 저장했습니다."
+                )
+                state = state.copy(photoImportStatus = "사진 ${downloaded.size}장 저장 완료")
+                lastAutoPhotoAt = System.currentTimeMillis()
+                describeImportedPhoto(downloaded)
+            }
+            return true
+        } catch (e: Exception) {
+            appendLog("오류", "안경 Wi-Fi(AP) 가져오기 실패: ${e.message}")
+            // AP 접속은 됐는데 FTP·저장이 실패한 경우에는 폴백을 돌리지 않는다.
+            return reachedGlasses
+        } finally {
+            acceptApWifiIp = false
+            runCatching {
+                val doneFrames = ArrayList<Pair<ByteArray, String>>()
+                if (success && downloadedCount > 0) {
+                    doneFrames.add(M88Wifi.buildDownloadDone() to "다운로드 완료 알림")
+                }
+                if (wifiTurnedOn) {
+                    doneFrames.add(M88Wifi.buildWifiSwitch(false) to "안경 Wi-Fi(AP) 끄기")
+                }
+                if (doneFrames.isNotEmpty()) {
+                    bleClient.sendM88Commands(doneFrames, withResponse = false, gapMs = 120L)
+                }
+            }
+            runCatching { glassesAp.release() }
+            wifiIpWaiter = null
+            state = state.copy(photoImporting = false)
+        }
+    }
+
+    /**
+     * 방금 가져온 사진 중 가장 최근 1장을 바로 설명한다 (핫스팟·안경 AP 두 경로 공용).
+     */
+    private fun describeImportedPhoto(downloaded: List<Uri>) {
+        val newest = downloaded.lastOrNull() ?: return
+        // 갤러리 감시가 같은 사진을 또 설명하지 않게 잠깐 잠근다.
+        lastAutoPhotoAt = System.currentTimeMillis()
+        if (state.session == SessionState.LIVE) {
+            if (state.engine == EngineMode.REST) {
+                askRestWithPhoto(newest, AUTO_PHOTO_PROMPT)
+            } else {
+                sendPhoto(newest, GLASSES_PHOTO_PROMPT)
+            }
+        } else if (state.apiKey.trim().isNotEmpty()) {
+            // 대화를 켜지 않아도 바로 설명한다 (TTS 로 읽어 준다).
+            lastPendingPhotoUri = null
+            appendLog("시스템", "📷 대기 중이지만 방금 찍은 사진을 바로 설명합니다.")
+            analyzePhotoInStandby(newest)
+        } else {
+            lastPendingPhotoUri = newest
+            lastPendingPhotoAt = System.currentTimeMillis()
+            appendLog(
+                "안내",
+                "설명을 들으려면 설정에서 Gemini API 키를 넣어 주세요. '대화 시작' 을 누르면 이 사진을 설명합니다."
+            )
         }
     }
 
@@ -1810,15 +2007,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 when {
                     ip == null -> "안경 Wi-Fi 상태 $wifiState"
                     usable -> "안경 Wi-Fi 접속됨 · 안경 IP $ip"
+                    wifiState == M88Wifi.STATE_AP_READY ->
+                        "안경 Wi-Fi AP 준비됨(상태 1, $ip) — 휴대폰이 안경 AP 에 접속합니다"
                     wifiState < M88Wifi.STATE_CONNECTED ->
                         "안경 Wi-Fi 접속 중(상태 $wifiState, $ip) — 안경 IP 보고를 계속 기다립니다"
                     else -> "안경 Wi-Fi 상태 $wifiState · 보고된 $ip 는 휴대폰 주소라 안경 주소를 직접 찾습니다"
                 }
             )
         }
-        // 쓸 수 있는 안경 IP 일 때만 대기를 끝낸다. 상태 1(접속 중)이나 휴대폰 주소는
-        // 완료시키지 않고 힌트 서브넷만 저장한 채 `54 04 02`(상태 2 + 안경 IP)를 계속 기다린다.
+        // 안경 AP 모드에서는 상태 1 이 "AP 주소"이므로 상태와 상관없이 받아들인다.
+        // 핫스팟 모드에서는 쓸 수 있는 안경 IP(상태 2 + 휴대폰 주소 아님)일 때만 대기를 끝낸다.
         if (usable) {
+            wifiIpWaiter?.complete(ip)
+        } else if (acceptApWifiIp && ip != null) {
             wifiIpWaiter?.complete(ip)
         }
     }
@@ -1877,14 +2078,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** FTP 로 안경의 새 사진만 받아 갤러리에 저장하고, 저장된 Uri 목록을 돌려준다. */
-    private fun fetchNewPhotos(ip: String, limit: Int = 3): List<Uri> {
+    private fun fetchNewPhotos(
+        ip: String,
+        limit: Int = 3,
+        factory: javax.net.SocketFactory? = null
+    ): List<Uri> {
         val imported = prefs.getStringSet(KEY_IMPORTED_FILES, emptySet()).orEmpty().toMutableSet()
         val ftp = GlassesFtp.open(
             host = ip,
             port = M88Wifi.FTP_PORT,
             user = M88Wifi.FTP_USER,
             password = M88Wifi.FTP_PASSWORD,
-            timeoutMs = 8_000
+            timeoutMs = 8_000,
+            factory = factory
         )
         val saved = ArrayList<Uri>()
         try {

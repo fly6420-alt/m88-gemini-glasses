@@ -1425,7 +1425,7 @@ private fun PhotoImportCard(
             ) {
                 Text(
                     (if (hotspotExpanded) "▾" else "▸") +
-                        " 📶 2.4GHz 모바일 핫스팟 직접 지정 (임시 핫스팟 5GHz 막힘 해결)",
+                        " 📶 (예비) 2.4GHz 모바일 핫스팟 직접 지정 — 안경 Wi-Fi 접속이 안 될 때",
                     fontSize = 12.sp
                 )
             }
