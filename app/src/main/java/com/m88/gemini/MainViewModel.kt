@@ -1843,24 +1843,46 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             )
 
             step("안경 Wi-Fi(AP)에 접속하는 중…")
+            // 1단계: 이름으로 만든 유력 후보 몇 개만 짧게 시도한다.
+            val named = glassesAp.candidates(bleName, bleAddress)
             var joined: GlassesAp.Joined? = runCatching {
                 glassesAp.join(
-                    glassesAp.candidates(bleName, bleAddress),
-                    onNote = { appendLog("안경", it) }
+                    named.take(3),
+                    onNote = { appendLog("안경", it) },
+                    attemptTimeoutMs = 10_000L
                 )
             }.onFailure { appendLog("안경", "기본 후보 접속 실패: ${it.message}") }.getOrNull()
 
+            // 2단계: 주변 Wi-Fi 를 훑어 안경처럼 생긴 SSID(이름·MAC·제조사 주소)를 찾아 시도한다.
             if (joined == null) {
-                // 이름·비밀번호 추측이 빗나갔을 때: 주변 Wi-Fi 를 훑어 안경처럼 생긴 SSID 를 찾는다.
                 step("주변 Wi-Fi에서 안경 AP를 찾는 중…")
                 val scanned = withContext(Dispatchers.IO) {
                     glassesAp.scanForGlassesSsid(bleName, bleAddress)
                 }
                 if (scanned.isNotEmpty()) {
+                    appendLog(
+                        "안경",
+                        "검색된 안경 후보: " + scanned.map { it.label }.distinct().joinToString(", ")
+                    )
                     joined = runCatching {
-                        glassesAp.join(scanned, onNote = { appendLog("안경", it) })
+                        glassesAp.join(
+                            scanned.take(6),
+                            onNote = { appendLog("안경", it) },
+                            attemptTimeoutMs = 12_000L
+                        )
                     }.onFailure { appendLog("안경", "검색된 후보 접속 실패: ${it.message}") }.getOrNull()
                 }
+            }
+
+            // 3단계: 남은 후보(비밀번호 변형 등)도 마저 시도한다.
+            if (joined == null && named.size > 3) {
+                joined = runCatching {
+                    glassesAp.join(
+                        named.drop(3).take(3),
+                        onNote = { appendLog("안경", it) },
+                        attemptTimeoutMs = 10_000L
+                    )
+                }.onFailure { appendLog("안경", "추가 후보 접속 실패: ${it.message}") }.getOrNull()
             }
             val ap = joined
             if (ap == null) {
