@@ -12,8 +12,8 @@ android {
         applicationId = "com.m88.gemini"
         minSdk = 26
         targetSdk = 35
-        versionCode = 13
-        versionName = "2.3.4"
+        versionCode = 14
+        versionName = "2.3.5"
     }
 
     buildTypes {
@@ -37,6 +37,11 @@ android {
 
     buildFeatures {
         compose = true
+    }
+
+    testOptions {
+        // 단위 테스트에서 android.util.Log 같은 프레임워크 호출이 예외를 내지 않게 한다 (FTP 가짜 서버 테스트용)
+        unitTests.isReturnDefaultValues = true
     }
 
     packaging {
@@ -63,4 +68,6 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
+
+    testImplementation("junit:junit:4.13.2")
 }

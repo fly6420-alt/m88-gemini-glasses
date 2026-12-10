@@ -2130,7 +2130,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             var targets: List<GlassesFtp.RemoteFile> = emptyList()
             var attempt = 0
             while (attempt < 5) {
-                val files = ftp.listFiles()
+                val files = listGlassesPhotos(ftp)
+                    .filter { !it.isDir }
                     .filter { it.name.endsWith(".jpg", true) || it.name.endsWith(".jpeg", true) }
                     .sortedWith(
                         compareByDescending<GlassesFtp.RemoteFile> { it.modifiedMs }
@@ -2174,6 +2175,28 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             runCatching { ftp.close() }
         }
         return saved
+    }
+
+    /**
+     * 안경 FTP 에서 사진 후보 목록을 읽는다.
+     *
+     * 안경 펌웨어에 따라 사진이 루트가 아니라 `DCIM`·`PHOTO` 같은 하위 폴더에 있을 수 있다.
+     * 루트에 사진이 있으면 **예전과 똑같이 루트만** 읽고, 없을 때만 [GlassesFtp.PHOTO_DIRS] 를 차례로 본다.
+     * 하위 폴더에서 찾은 파일은 `DCIM/x.jpg` 처럼 폴더를 붙인 이름으로 돌려준다.
+     */
+    private fun listGlassesPhotos(ftp: GlassesFtp): List<GlassesFtp.RemoteFile> {
+        fun isPhoto(file: GlassesFtp.RemoteFile): Boolean =
+            !file.isDir && (file.name.endsWith(".jpg", true) || file.name.endsWith(".jpeg", true))
+        val root = ftp.listFiles().filterNot { it.isDir }
+        if (root.any { isPhoto(it) }) return root
+        val nested = ArrayList<GlassesFtp.RemoteFile>()
+        for (dir in GlassesFtp.PHOTO_DIRS) {
+            val files = runCatching { ftp.listFilesIn(dir) }.getOrNull().orEmpty()
+            files.filterNot { it.isDir }.forEach { nested.add(it.copy(name = "$dir/${it.name}")) }
+            if (nested.any { isPhoto(it) }) break
+        }
+        Log.d("GlassesPhoto", "안경 목록: 루트 ${root.size}개, 하위 폴더 ${nested.size}개")
+        return root + nested
     }
 
     fun setAutoImportPhotos(enabled: Boolean) {

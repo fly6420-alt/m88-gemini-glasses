@@ -84,6 +84,29 @@ Wheatpro `BluetoothLeService.d(String)` 파서와 `com.wheatpro.app.manager.apwi
 
 ## 이전 버전 기록
 
+### v2.3.5 (2026-12-10) — MLSD 파일명 파싱 수정 (실기기 사진 가져오기 성공)
+
+실기기에서 안경 AP 접속·`192.168.48.1` FTP 접속·목록 조회까지 성공했고, 사진 요청만 실패했다:
+
+```
+안경 Wi-Fi(AP) 가져오기 실패: 사진 요청 거부
+(perm=-rwxrwxrwx;modify=20980115235620;size=258698; 19700115235618.jpeg): 501 Unknown error.
+```
+
+- **원인**: 안경 FTP 서버는 `MLSD` 에 RFC 3659 형식으로 답한다 — 사실(fact) 구역 `key=value;…;`, 그 뒤 **한 칸 공백**, 그 뒤가 파일명.
+  v2.3.4 의 `mlSd()` 는 **첫 번째 `;`** 뒤를 모두 파일명으로 삼아 `RETR` 에 줄 전체를 넘겼고, 서버가 `501 Unknown error` 로 거절했다
+- **수정**: `GlassesFtp.parseListLine()` 하나로 `MLSD`·`LIST` 응답을 모두 해석한다
+  - 구분자는 **`; `(세미콜론+공백)** — 사실 값에는 공백이 없으므로 파일명에 `;`·공백이 있어도 안전하다
+  - `size=` 로 크기, `modify=`(`yyyyMMddHHmmss`, UTC) 로 수정시각을 채운다 (같은 사진 재수신 판단·최신순 정렬에 쓴다)
+  - `type=dir`, 없으면 `perm`(디렉터리는 `e` 가 있고 `r` 이 없다) 으로 디렉터리를 구분해 사진 후보에서 뺀다
+  - `ls -l` 형식 `LIST` 줄, 파일명만 오는 `NLST` 줄도 같은 함수로 받는다
+- **`RETR` 이름 정리**: 목록 줄 전체가 들어와도 `fileNameOnly()` 가 `; ` 뒤 파일명만 남긴다. 개행 문자가 있으면 명령 주입을 막기 위해 거부한다
+- **하위 폴더 대비**: 사진이 루트에 없을 때만 `DCIM`·`PHOTO`·`Photos`·`IMG`·`PIC`·`100MEDIA` 를 `CWD` 로 확인하고,
+  경로째 `RETR` 을 거절하는 서버에는 그 폴더로 들어가 파일명만으로 다시 시도한다 (`CDUP` 으로 복귀). 루트에 사진이 있으면 예전과 똑같이 루트만 읽는다
+- **검증**: 로컬 `./gradlew assembleDebug` 성공, 단위 테스트 12개 통과
+  (`GlassesFtpListParseTest` 10개 + 가짜 FTP 서버로 목록→다운로드를 끝까지 돌리는 `GlassesFtpDownloadTest` 2개 —
+  서버가 받은 `RETR` 인자가 정확히 `19700115235618.jpeg` 인지까지 확인)
+
 ### v2.3.3 (2026-12-10) — 핫스팟 대역 우회
 
 - 임시 핫스팟이 5GHz 로 열리면 안경(2.4GHz 전용)이 못 붙는 문제를 피하려고
