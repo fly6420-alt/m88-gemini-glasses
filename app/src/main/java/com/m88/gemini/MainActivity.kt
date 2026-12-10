@@ -5,7 +5,9 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.view.KeyEvent
+import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
@@ -14,6 +16,7 @@ import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.m88.gemini.service.MediaButtonDispatcher
+import com.m88.gemini.service.SessionBridge
 import com.m88.gemini.ui.MainScreen
 import com.m88.gemini.ui.theme.M88GeminiTheme
 
@@ -46,6 +49,24 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+
+        // v2.3.9 — "앱을 꺼도 안경 버튼으로 사진 설명"
+        // 뒤로 가기로 앱을 완전히 닫으면 ViewModel(대화 엔진)이 사라져 안경 버튼이 먹통이 된다.
+        // 대기용 포그라운드 서비스가 돌고 있으면 앱을 종료하지 않고 백그라운드로 보낸다.
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (SessionBridge.serviceRunning) {
+                    Toast.makeText(
+                        applicationContext,
+                        "백그라운드에서 계속 동작합니다. 완전히 끄려면 알림의 ⏹ 종료를 누르세요.",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    moveTaskToBack(true)
+                } else {
+                    finish()
+                }
+            }
+        })
     }
 
     /**

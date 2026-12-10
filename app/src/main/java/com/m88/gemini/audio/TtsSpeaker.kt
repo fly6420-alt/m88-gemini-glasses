@@ -1,6 +1,8 @@
 package com.m88.gemini.audio
 
 import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Bundle
 import android.os.Handler
@@ -32,6 +34,19 @@ class TtsSpeaker(context: Context) {
 
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    private val audioManager: AudioManager? =
+        appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+
+    /** 이번 발화를 위해 잡아 둔 오디오 포커스 (끝나면 반납한다) */
+    private var focusRequest: AudioFocusRequest? = null
+
+    /** 다른 앱(통화 등)이 오디오를 가져가면 읽기를 멈춘다. */
+    private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
+        if (change == AudioManager.AUDIOFOCUS_LOSS) {
+            mainHandler.post { stop() }
+        }
+    }
 
     @Volatile
     var volume: Float = 1.0f
@@ -107,6 +122,10 @@ class TtsSpeaker(context: Context) {
         }
         current.setSpeechRate(rate)
         current.setPitch(pitch)
+        // 스피커·블루투스(안경) 출력을 '음성' 으로 알려 준다 — 미디어 스트림으로 나가도
+        // 안경 A2DP 스피커에서 또렷하게 들리고, 다른 앱 음악은 잠깐 줄어든다.
+        runCatching { current.setAudioAttributes(audioAttributes()) }
+        requestFocus()
         val params = Bundle().apply {
             putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, streamType)
             putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, volume)
@@ -114,6 +133,7 @@ class TtsSpeaker(context: Context) {
         val mode = if (interrupt) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
         val result = current.speak(clean, mode, params, UTTERANCE_ID)
         if (result != TextToSpeech.SUCCESS) {
+            abandonFocus()
             listener?.onTtsError("음성 합성을 시작하지 못했습니다.")
         }
     }
@@ -122,6 +142,46 @@ class TtsSpeaker(context: Context) {
         runCatching { engine?.stop() }
         pendingText = null
         isSpeaking = false
+        abandonFocus()
+    }
+
+    /** 지금 설정에 맞는 오디오 속성 — 통화 경로면 통화용, 아니면 미디어(음성)용 */
+    private fun audioAttributes(): AudioAttributes {
+        val usage = if (streamType == AudioManager.STREAM_VOICE_CALL) {
+            AudioAttributes.USAGE_VOICE_COMMUNICATION
+        } else {
+            AudioAttributes.USAGE_MEDIA
+        }
+        return AudioAttributes.Builder()
+            .setUsage(usage)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
+    }
+
+    /**
+     * 말하는 짧은 동안만 오디오 포커스를 잡는다 (AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK).
+     * 포커스가 없어도 읽기는 하되, 있으면 안드로이드가 안경(A2DP) 출력을 확실히 잡아 준다.
+     */
+    private fun requestFocus() {
+        val manager = audioManager ?: return
+        if (focusRequest != null) return
+        val request = AudioFocusRequest.Builder(
+            AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
+        )
+            .setAudioAttributes(audioAttributes())
+            .setOnAudioFocusChangeListener(focusListener, mainHandler)
+            .setWillPauseWhenDucked(false)
+            .build()
+        focusRequest = request
+        runCatching { manager.requestAudioFocus(request) }
+    }
+
+    private fun abandonFocus() {
+        val manager = audioManager
+        val request = focusRequest
+        focusRequest = null
+        if (manager == null || request == null) return
+        runCatching { manager.abandonAudioFocusRequest(request) }
     }
 
     /** 이 기기에서 쓸 수 있는 한국어 목소리 이름 목록 */
@@ -161,6 +221,7 @@ class TtsSpeaker(context: Context) {
             listener?.onTtsError("이 기기에서 음성 합성을 쓸 수 없습니다. (status=$status)")
             return
         }
+        runCatching { current.setAudioAttributes(audioAttributes()) }
         val language = current.setLanguage(Locale.KOREAN)
         if (language == TextToSpeech.LANG_MISSING_DATA || language == TextToSpeech.LANG_NOT_SUPPORTED) {
             current.setLanguage(Locale.getDefault())
@@ -183,17 +244,20 @@ class TtsSpeaker(context: Context) {
 
         override fun onDone(utteranceId: String?) {
             isSpeaking = false
+            abandonFocus()
             mainHandler.post { listener?.onTtsDone() }
         }
 
         @Deprecated("Deprecated in Java")
         override fun onError(utteranceId: String?) {
             isSpeaking = false
+            abandonFocus()
             mainHandler.post { listener?.onTtsError("음성 합성 중 오류가 났습니다.") }
         }
 
         override fun onError(utteranceId: String?, errorCode: Int) {
             isSpeaking = false
+            abandonFocus()
             mainHandler.post { listener?.onTtsError("음성 합성 오류 (code=$errorCode)") }
         }
     }

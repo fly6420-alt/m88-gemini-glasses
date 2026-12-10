@@ -34,6 +34,7 @@ import com.m88.gemini.media.PhotoWatcher
 import com.m88.gemini.service.AssistantService
 import com.m88.gemini.service.MediaButtonGuard
 import com.m88.gemini.service.SessionBridge
+import com.m88.gemini.service.StandbyPolicy
 import com.m88.gemini.settings.AnswerLength
 import com.m88.gemini.settings.EngineMode
 import com.m88.gemini.settings.LiveVoices
@@ -232,6 +233,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         /** 에코 방지 게이트를 확인하는 주기 */
         private const val ECHO_POLL_MS = 100L
 
+        /** 안경이 `54 04 01`(AP 켬)을 알리고 나서 SSID 비콘이 올라올 때까지 기다리는 시간 */
+        private const val AP_BEACON_WAIT_MS = 500L
+
+        /** 안경 AP 접속이 모두 실패했을 때 한 번 더 시도하기 전에 쉬는 시간 */
+        private const val AP_RETRY_WAIT_MS = 2_000L
+
         /** 음성 촬영 트리거가 반응하는 말. */
         private val CAPTURE_PHRASES = listOf("찍어", "찍을게", "찍어줘", "지금 보고 있는", "이거 봐")
 
@@ -326,7 +333,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         override fun onStopRequested() {
-            mainHandler.post { stopSession() }
+            // 알림의 '⏹ 종료' 는 사용자가 직접 끈 것이므로 대기용으로도 남기지 않는다.
+            mainHandler.post { stopSession(forceServiceStop = true) }
         }
     }
 
@@ -365,6 +373,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 알림 문구를 마지막으로 보낸 값 */
     private var lastStatusPushed = ""
+
+    /** 대기용 포그라운드 서비스를 마지막으로 시작 시도한 시각 (백그라운드 반복 시도 방지) */
+    private var lastStandbyStartAt = 0L
 
     /** TTS 목소리 목록을 다시 시도한 횟수 */
     private var ttsRetry = 0
@@ -503,6 +514,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 refreshRoute()
                 keepAudioRouteAlive()
                 keepWakeListening()
+                syncStandbyService()
                 pushStatus()
                 delay(3_000)
             }
@@ -658,17 +670,64 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun setBackgroundMode(enabled: Boolean) {
         state = state.copy(backgroundMode = enabled)
         prefs.edit().putBoolean(KEY_BACKGROUND, enabled).apply()
-        if (enabled && state.active) {
-            AssistantService.start(getApplication())
-        } else if (!enabled) {
+        if (enabled) {
+            // 대화 중이 아니어도, 안경이 연결되어 있으면 대기용 서비스를 띄운다.
+            syncStandbyService()
+        } else {
             AssistantService.stop(getApplication())
             state = state.copy(foregroundService = false)
         }
         appendLog(
             "시스템",
-            if (enabled) "화면을 꺼도 계속 동작하도록 백그라운드 실행을 켰습니다."
-            else "백그라운드 실행을 껐습니다. 화면을 끄면 대화가 멈춥니다."
+            if (enabled) {
+                "화면을 꺼도 계속 동작하도록 백그라운드 실행을 켰습니다. " +
+                    "안경이 연결되어 있으면 대화를 켜지 않아도 안경 버튼으로 사진 설명이 됩니다."
+            } else {
+                "백그라운드 실행을 껐습니다. 화면을 끄면 안경 버튼이 동작하지 않습니다."
+            }
         )
+    }
+
+    /**
+     * 대기 중에도 포그라운드 서비스를 유지한다 (v2.3.9).
+     *
+     * 왜 필요한가: 화면이 꺼지거나 앱이 뒤로 가면 프로세스가 곧바로 '백그라운드' 가 되고,
+     * 안드로이드의 Wi-Fi 스택(`WifiNetworkFactory`)은 **포그라운드 앱/서비스**에서 온
+     * `WifiNetworkSpecifier` 요청만 받아 준다. 서비스가 없으면 안경 Wi-Fi(AP) 접속이
+     * `onUnavailable` 로 즉시(1초 이내) 거절되어, 안경 AP 를 켜자마자 끄는 일이 생겼다.
+     * (2026-12-10 22:37:48 `54 04 01` → 22:37:49 AP 끄기 로그)
+     *
+     *  - 조건: 백그라운드 실행이 켜져 있고 + 안경 BLE 가 연결되어 있고 + 대화 중이 아닐 때
+     *  - 서비스를 종료하는 경우: 사용자가 알림의 ⏹ 종료를 눌렀거나, BLE 가 끊겼거나,
+     *    백그라운드 실행을 껐을 때
+     */
+    private fun syncStandbyService() {
+        val sessionActive =
+            state.session == SessionState.LIVE || state.session == SessionState.CONNECTING
+        val want = StandbyPolicy.keepService(
+            backgroundMode = state.backgroundMode,
+            bleConnected = state.bleState == BleState.CONNECTED,
+            sessionActive = sessionActive
+        )
+        if (sessionActive) return
+        if (want) {
+            if (!AssistantService.isRunning()) {
+                // 백그라운드에서는 시작이 막힐 수 있다 — 3초마다 되풀이하지 않도록 30초에 한 번만 시도한다.
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastStandbyStartAt < 30_000L) return
+                lastStandbyStartAt = now
+                AssistantService.start(getApplication())
+                if (!SessionBridge.serviceRunning) return
+                appendLog(
+                    "시스템",
+                    "🕶️ 안경 연결됨 · 버튼 대기 중 — 화면을 꺼도 안경 버튼으로 사진을 가져와 설명합니다."
+                )
+            }
+            if (!state.foregroundService) state = state.copy(foregroundService = true)
+        } else if (state.session == SessionState.IDLE && AssistantService.isRunning()) {
+            AssistantService.stop(getApplication())
+            state = state.copy(foregroundService = false)
+        }
     }
 
     fun setAutoReconnect(enabled: Boolean) {
@@ -891,7 +950,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             appendLog("안내", "이미 안경 사진을 가져오는 중입니다. 끝나면 바로 설명합니다.")
             return
         }
-        if (state.apiKey.trim().isNotEmpty()) speakInStandby("안경 사진을 가져오는 중입니다.")
+        if (state.apiKey.trim().isNotEmpty()) {
+            speakInStandby("안경 사진을 가져오는 중입니다.")
+        } else {
+            speakInStandby("안경 사진을 가져옵니다. 설명을 들으려면 설정에서 API 키를 먼저 넣어 주세요.")
+        }
         importGlassesPhotos(auto = true, fallbackLatest = true)
     }
 
@@ -924,13 +987,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         startMediaButtonGuardIfNeeded()
                         // BLE 만 붙은 상태일 수 있다. 오디오(HFP/A2DP)가 없으면 바로 밀어 준다.
                         tryConnectGlassesAudio(auto = true)
+                        // 화면을 꺼도 안경 버튼으로 사진 설명이 되도록 대기용 서비스를 유지한다.
+                        syncStandbyService()
                     }
-                    if (bleState == BleState.DISCONNECTED && !state.autoReconnect) {
-                        state = state.copy(
-                            bleProtocolSupported = false,
-                            bleBattery = -1,
-                            bleCharging = false
-                        )
+                    if (bleState == BleState.DISCONNECTED) {
+                        // 안경이 끊기면 알림·서비스를 남기지 않는다 (대화 중이면 대화 쪽에서 정리).
+                        if (state.session == SessionState.IDLE) syncStandbyService()
+                        if (!state.autoReconnect) {
+                            state = state.copy(
+                                bleProtocolSupported = false,
+                                bleBattery = -1,
+                                bleCharging = false
+                            )
+                        }
                     }
                 }
             }
@@ -1935,17 +2004,43 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 "안경",
                 "54 04(AP) 대기: 보고 ${wifiReportCount}회 · 안경 주소 ${reported ?: "없음"}"
             )
+            // `54 04 01` 은 "AP 를 켰다" 는 뜻이고, 실제 SSID 비콘은 조금 뒤에 올라온다.
+            // 바로 접속을 시도하면 휴대폰이 "그런 네트워크 없음" 으로 즉시 포기한다 (v2.3.9).
+            if (reported != null) delay(AP_BEACON_WAIT_MS)
+            if (!glassesAp.isWifiEnabled()) {
+                appendLog(
+                    "안내",
+                    "휴대폰 Wi-Fi 가 꺼져 있습니다. 안경 사진은 휴대폰이 안경 Wi-Fi 에 직접 붙어야 받을 수 있어요. " +
+                        "폰 설정에서 Wi-Fi 를 켜 주세요(안드로이드 10 부터는 앱이 대신 켜지 못합니다)."
+                )
+            }
+
+            // 후보 목록으로 접속을 시도하고, 실패 이유를 로그에 남긴다.
+            suspend fun attemptJoin(
+                list: List<GlassesAp.Candidate>,
+                timeoutMs: Long,
+                label: String
+            ): GlassesAp.Joined? {
+                if (list.isEmpty()) return null
+                val startedAt = SystemClock.elapsedRealtime()
+                val result = runCatching {
+                    glassesAp.join(
+                        list,
+                        onNote = { appendLog("안경", it) },
+                        attemptTimeoutMs = timeoutMs
+                    )
+                }.onFailure { appendLog("안경", "$label 접속 실패: ${it.message}") }
+                val spent = SystemClock.elapsedRealtime() - startedAt
+                if (result.isFailure) {
+                    appendLog("안경", "$label: ${spent}ms 만에 끝남 (후보 ${list.size}개)")
+                }
+                return result.getOrNull()
+            }
 
             step("안경 Wi-Fi(AP)에 접속하는 중…")
             // 1단계: 이름으로 만든 유력 후보 몇 개만 짧게 시도한다.
             val named = glassesAp.candidates(bleName, bleAddress)
-            var joined: GlassesAp.Joined? = runCatching {
-                glassesAp.join(
-                    named.take(3),
-                    onNote = { appendLog("안경", it) },
-                    attemptTimeoutMs = 10_000L
-                )
-            }.onFailure { appendLog("안경", "기본 후보 접속 실패: ${it.message}") }.getOrNull()
+            var joined = attemptJoin(named.take(3), 10_000L, "기본 후보")
 
             // 2단계: 주변 Wi-Fi 를 훑어 안경처럼 생긴 SSID(이름·MAC·제조사 주소)를 찾아 시도한다.
             if (joined == null) {
@@ -1958,25 +2053,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         "안경",
                         "검색된 안경 후보: " + scanned.map { it.label }.distinct().joinToString(", ")
                     )
-                    joined = runCatching {
-                        glassesAp.join(
-                            scanned.take(6),
-                            onNote = { appendLog("안경", it) },
-                            attemptTimeoutMs = 12_000L
-                        )
-                    }.onFailure { appendLog("안경", "검색된 후보 접속 실패: ${it.message}") }.getOrNull()
+                    joined = attemptJoin(scanned.take(6), 12_000L, "검색된 후보")
                 }
             }
 
             // 3단계: 남은 후보(비밀번호 변형 등)도 마저 시도한다.
             if (joined == null && named.size > 3) {
-                joined = runCatching {
-                    glassesAp.join(
-                        named.drop(3).take(3),
-                        onNote = { appendLog("안경", it) },
-                        attemptTimeoutMs = 10_000L
-                    )
-                }.onFailure { appendLog("안경", "추가 후보 접속 실패: ${it.message}") }.getOrNull()
+                joined = attemptJoin(named.drop(3).take(3), 10_000L, "추가 후보")
+            }
+
+            // 4단계: 위 단계가 모두 순식간에 실패했다면(1초 이내) 안경 AP 신호가 아직 안 올라온 것이다.
+            //   잠깐 기다렸다가 한 번 더 시도한다 — 예전에는 이대로 포기하고 안경 Wi-Fi 를 꺼 버렸다.
+            if (joined == null) {
+                step("안경 Wi-Fi 신호를 다시 기다리는 중…")
+                appendLog("안경", "첫 시도에서 붙지 못했습니다 — 2초 뒤 한 번 더 시도합니다.")
+                delay(AP_RETRY_WAIT_MS)
+                joined = attemptJoin(named.take(4), 15_000L, "재시도")
             }
             val ap = joined
             if (ap == null) {
@@ -2103,6 +2195,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 "안내",
                 "설명을 들으려면 설정에서 Gemini API 키를 넣어 주세요. '대화 시작' 을 누르면 이 사진을 설명합니다."
             )
+            speakInStandby("설정에서 Gemini API 키를 먼저 넣어 주세요.")
         }
     }
 
@@ -2470,7 +2563,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
             SessionState.CONNECTING -> "연결하는 중…"
             SessionState.ERROR -> "오류 · 다시 시도해 주세요"
-            SessionState.IDLE -> "대기 중"
+            SessionState.IDLE -> StandbyPolicy.idleNotification(
+                backgroundMode = state.backgroundMode,
+                bleConnected = state.bleState == BleState.CONNECTED
+            )
         }
         SessionBridge.live = state.session == SessionState.LIVE
         if (text == lastStatusPushed) return
@@ -2583,14 +2679,24 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
-    fun stopSession() {
+    fun stopSession(forceServiceStop: Boolean = false) {
         if (state.session == SessionState.IDLE) {
-            AssistantService.stop(getApplication())
-            state = state.copy(foregroundService = false)
+            if (forceServiceStop) {
+                AssistantService.stop(getApplication())
+                state = state.copy(foregroundService = false)
+                appendLog("시스템", "백그라운드 실행을 종료했습니다. 안경 버튼은 이제 앱을 열어야 동작합니다.")
+            } else {
+                // 대화를 켜지 않은 상태 — 안경이 붙어 있으면 버튼 대기용 서비스는 그대로 둔다.
+                syncStandbyService()
+            }
             return
         }
         appendLog("시스템", "대화를 종료합니다.")
         shutdown(SessionState.IDLE)
+        if (forceServiceStop) {
+            AssistantService.stop(getApplication())
+            state = state.copy(foregroundService = false)
+        }
     }
 
     private fun createGeminiListener(): GeminiLiveClient.Listener {
@@ -2702,6 +2808,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         recorder = newRecorder
         state = state.copy(session = SessionState.LIVE, micMuted = false)
+        // 화면이 꺼져 있어도 마이크를 쓸 수 있게, 포그라운드 서비스 타입에 마이크를 더한다.
+        SessionBridge.live = true
+        AssistantService.start(getApplication())
         appendLog("시스템", "대화를 시작합니다. 안경에 대고 말해 보세요.")
         if (!state.glassesMic && state.useBluetooth) {
             appendLog(
@@ -2736,9 +2845,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             micMuted = false,
             micGated = false,
             usingTts = false,
-            foregroundService = false
+            // 안경이 붙어 있고 백그라운드 실행이 켜져 있으면 대기용 서비스는 계속 돌린다 (v2.3.9)
+            foregroundService = state.backgroundMode && state.bleState == BleState.CONNECTED
         )
-        AssistantService.stop(getApplication())
+        if (state.backgroundMode && state.bleState == BleState.CONNECTED) {
+            // 대화만 끝내고 대기용 서비스는 유지한다 — 화면이 꺼져도 안경 버튼이 살아 있게.
+            if (!AssistantService.isRunning()) AssistantService.start(getApplication())
+        } else {
+            AssistantService.stop(getApplication())
+        }
         SessionBridge.live = false
 
         viewModelScope.launch(Dispatchers.Default) {
@@ -2765,6 +2880,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun startRestSession() {
         state = state.copy(session = SessionState.LIVE, engine = EngineMode.REST)
+        SessionBridge.live = true
+        AssistantService.start(getApplication())
         val mediaOnly = state.useBluetooth && !state.glassesMic
         val route = if (mediaOnly) {
             routeManager.startPhoneMicMediaRoute()
@@ -2929,7 +3046,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      */
     private fun analyzePhotoInStandby(uri: Uri) {
         val apiKey = state.apiKey.trim()
-        if (apiKey.isEmpty()) return
+        if (apiKey.isEmpty()) {
+            // 화면을 보지 않는 상태(주머니·안경)라면 소리로 알려 줘야 한다.
+            appendLog("안내", "사진을 설명하려면 설정에서 Gemini API 키를 넣어 주세요.")
+            speakInStandby("사진을 설명하려면 설정에서 API 키를 먼저 넣어 주세요.")
+            return
+        }
         appendLog(
             "시스템",
             "사진을 바로 설명합니다 (${state.mode.label} 모드) — 답은 안경(또는 폰) 스피커로 읽어 드립니다."
@@ -2972,8 +3094,27 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private fun speakInStandby(text: String) {
         standbyRouteActive = false
         tts.streamType = android.media.AudioManager.STREAM_MUSIC
-        ensureGlassesMediaRoute()
         applyVoiceSettings()
+        // 안경(A2DP) 오디오가 아직 안 붙어 있으면 이번 소리라도 안경으로 나가게 잠깐 기다린다.
+        if (state.useBluetooth && routeManager.bluetoothAudioDevice() == null) {
+            ensureGlassesMediaRoute()
+            viewModelScope.launch {
+                val deadline = SystemClock.elapsedRealtime() + 2_500L
+                while (SystemClock.elapsedRealtime() < deadline &&
+                    routeManager.bluetoothAudioDevice() == null
+                ) {
+                    delay(250L)
+                }
+                refreshRoute()
+                // 기다리는 사이에 대화가 시작되었으면 거기서 읽는다.
+                if (state.session == SessionState.IDLE || state.session == SessionState.ERROR) {
+                    applyVoiceSettings()
+                    tts.speak(text)
+                }
+            }
+            return
+        }
+        ensureGlassesMediaRoute()
         tts.speak(text)
     }
 

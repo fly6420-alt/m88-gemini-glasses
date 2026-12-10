@@ -58,6 +58,9 @@ class GlassesAp(private val context: Context) {
 
         /** 접속 시도 하나에 주는 시간 */
         private const val ATTEMPT_TIMEOUT_MS = 18_000L
+
+        /** 실패한 접속을 정리한 뒤 다음 후보까지 쉬는 시간 */
+        private const val RELEASE_SETTLE_MS = 250L
     }
 
     data class Candidate(val ssid: String, val password: String, val why: String) {
@@ -113,6 +116,9 @@ class GlassesAp(private val context: Context) {
         runCatching { manager.isWifiEnabled = true }
         return manager.isWifiEnabled
     }
+
+    /** 지금 휴대폰 Wi-Fi 가 켜져 있는지 (안드로이드 10+ 에서는 앱이 직접 못 켠다 — 사용자 안내용) */
+    fun isWifiEnabled(): Boolean = runCatching { wifiManager?.isWifiEnabled == true }.getOrDefault(false)
 
     /** 안드로이드 12 이하에서는 위치 서비스가 꺼져 있으면 Wi-Fi 검색·접속이 막힌다. */
     fun isLocationEnabled(): Boolean {
@@ -247,6 +253,9 @@ class GlassesAp(private val context: Context) {
             Log.d(TAG, "안경 AP 접속 실패 (${candidate.ssid}): $reason")
             errors.add("${candidate.ssid}: $reason")
             release()
+            // `WifiNetworkSpecifier` 콜백이 시스템에서 정리될 시간을 잠깐 준다.
+            // 바로 다음 후보를 요청하면 이전 요청과 부딪혀 "이미 요청 중" 으로 즉시 거절될 수 있다.
+            delay(RELEASE_SETTLE_MS)
         }
         throw JoinError(
             "안경 Wi-Fi 에 붙지 못했습니다 (" + errors.take(4).joinToString(" / ") + ")"
