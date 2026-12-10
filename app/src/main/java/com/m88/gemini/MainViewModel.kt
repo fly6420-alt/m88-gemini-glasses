@@ -1824,6 +1824,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             lastReportedSubnetPrefix = null
 
             step("안경 Wi-Fi(AP)를 켭니다…")
+            if (!glassesAp.ensureWifiEnabled()) {
+                appendLog("안내", "휴대폰 Wi-Fi 가 꺼져 있습니다. 안경 사진은 Wi-Fi 로만 받을 수 있어 켜 주셔야 합니다.")
+            }
+            if (!glassesAp.isLocationEnabled()) {
+                appendLog(
+                    "안내",
+                    "위치 서비스가 꺼져 있어 Wi-Fi 검색·접속이 막힐 수 있습니다. 안드로이드 12 이하에서는 위치를 켜 주세요."
+                )
+            }
             bleClient.sendM88Commands(
                 listOf(
                     M88Wifi.buildFileCountQuery() to "사진 개수 조회",

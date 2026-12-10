@@ -105,6 +105,15 @@ class GlassesAp(private val context: Context) {
         return missing
     }
 
+    /** Wi-Fi 가 꺼져 있으면 켜 본다 (안경 AP 접속 전제 조건) */
+    @Suppress("DEPRECATION")
+    fun ensureWifiEnabled(): Boolean {
+        val manager = wifiManager ?: return false
+        if (manager.isWifiEnabled) return true
+        runCatching { manager.isWifiEnabled = true }
+        return manager.isWifiEnabled
+    }
+
     /** 안드로이드 12 이하에서는 위치 서비스가 꺼져 있으면 Wi-Fi 검색·접속이 막힌다. */
     fun isLocationEnabled(): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) return true
