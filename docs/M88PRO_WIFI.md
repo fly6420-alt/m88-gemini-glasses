@@ -84,6 +84,44 @@ Wheatpro `BluetoothLeService.d(String)` 파서와 `com.wheatpro.app.manager.apwi
 
 ## 이전 버전 기록
 
+### v2.3.7 (2026-12-10) — 최신 사진 선택과 버튼 음악 재생 차단
+
+v2.3.6 실기기에서 `안경 AP 접속 → FTP 125 전송 → Gemini 3.5 Flash Lite 설명` 파이프라인은 끝까지 동작했고,
+사용자가 두 가지 불편을 알려 왔다.
+
+**① "방금 찍은 게 아냐" — 엉뚱한 사진을 설명**
+
+- 안경 RTC 가 맞지 않아 목록이 `perm=…;modify=20980115235620;size=258698; 19700115235618.jpeg` 처럼 **미래 시각(2098년)** 을 준다.
+  `fetchNewPhotos()` 가 `modifiedMs` 내림차순으로 정렬한 뒤 `.reversed()` 해서, 앞에 올라온 2098년(예전) 사진이 **마지막 항목**이 되었고
+  `describeImportedPhoto()` 의 `lastOrNull()` 이 그 사진을 골랐다.
+- 새 `media/PhotoOrder.kt`: ① `modify=` 가 2024~2030년이면 그 값 ② 아니면 파일명의 14자리(`yyyyMMddHHmmss`) ③ 둘 다 아니면 "시각 없음"
+  (파일명 큰 순 → 목록 뒤 순). 신뢰 등급(수정시각 > 파일명 > 없음) 순으로 묶어 **최신 먼저** 돌려준다.
+- `fetchNewPhotos()` 는 이제 **최신 먼저** `List<ImportedPhoto>` 를 돌려주고 `describeImportedPhoto()` 는 `firstOrNull()` 을 쓴다.
+  대화 기록에 `📷 설명할 사진: <파일명> — n장 중 최신, <기준>` 이 남고, Logcat 에는 받은 목록의 정렬 상태가 찍힌다.
+- 안경 버튼 자동 가져오기는 `limit = 1`(최신 1장), 수동 '지금 가져오기'는 10장 유지.
+
+**② "안경버튼누르면 노래가 계속 나와" — AVRCP 재생 키**
+
+- 안경 터치 버튼이 `KEYCODE_MEDIA_PLAY`/`PLAY_PAUSE` 를 보내 마지막으로 재생하던 앱(삼성 뮤직·유튜브 뮤직)이 저절로 재생됐다.
+- `service/MediaButtonGuard.kt`: 안경 BLE 연결 중(=앱 실행 중) 표준 `MediaSession` 을 `STATE_PLAYING` 으로 활성화하고,
+  `PLAY`/`PLAY_PAUSE`/`HEADSETHOOK`/`PAUSE`/`STOP` 을 소비(`return true`)한다. 재생 키는 `MediaButtonDispatcher.onPress()` 로 이어
+  앱 동작(대화 토글/사진 설명)을 부른다. 다음 곡·볼륨 키는 통과시킨다. 오디오 포커스·출력 경로는 건드리지 않는다.
+- 설정 토글 **🔇 안경 버튼으로 음악이 재생되지 않게 막기**(prefs `block_glasses_media_buttons`, 기본 true).
+  대화 중에는 기존 `AssistantService` 세션도 같은 신호를 받는다.
+- `service/MediaKeyPolicy.kt`: 어떤 키를 소비/트리거할지 순수 함수로 분리(단위 테스트).
+
+**③ 대화 없이도 버튼으로 사진 설명**
+
+- `captureWithGlasses()`(파란 버튼)는 M88Pro 일 때 대화 여부와 무관하게 `importGlassesPhotos(auto = true)` 로 최신 사진을 가져와 설명한다.
+- 안경 버튼 한 번: 대화 중이면 마이크 토글, 대기 중이면 최신 안경 사진을 가져와 `analyzePhotoInStandby()`(REST + TTS)로 설명.
+  새 사진이 없으면 10분 내 갤러리 사진으로 대신 설명하고, 없으면 대화를 시작한다.
+- 단위 테스트 30개 통과(PhotoOrderTest 7, MediaKeyPolicyTest 3 추가).
+
+### v2.3.6 (2026-12-10) — FTP 125 전송 시작 + REST 기본 모델
+
+- 데이터 전송 시작 응답을 `150` 만 정상으로 보던 것을 RFC 959 1xx 전체(`125 Data connection already open; transfer starting.` 포함)로 확장 (`RETR`·`MLSD`·`LIST`).
+- REST 기본 모델을 `gemini-3.5-flash-lite` 로 바꾸고, 404 면 예비 모델로 자동 재시도.
+
 ### v2.3.5 (2026-12-10) — MLSD 파일명 파싱 수정 (실기기 사진 가져오기 성공)
 
 실기기에서 안경 AP 접속·`192.168.48.1` FTP 접속·목록 조회까지 성공했고, 사진 요청만 실패했다:

@@ -12,6 +12,14 @@ object SessionBridge {
         /** 안경 버튼 한 번: 대화 시작/마이크 켜고 끄기 */
         fun onToggleTalk()
 
+        /**
+         * 안경 버튼(블루투스 재생 키) 한 번.
+         * 대화 중이면 [onToggleTalk] 과 같고, 대기 중이면 방금 사진을 가져와 바로 설명한다.
+         */
+        fun onGlassesButton() {
+            onToggleTalk()
+        }
+
         /** 안경 버튼 두 번: 즉시 사진 촬영 + 분석 */
         fun onCapture()
 

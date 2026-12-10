@@ -28,9 +28,11 @@ import com.m88.gemini.gemini.GeminiLiveClient
 import com.m88.gemini.gemini.GeminiRestClient
 import com.m88.gemini.media.GlassesFtp
 import com.m88.gemini.media.GlassesGallery
+import com.m88.gemini.media.PhotoOrder
 import com.m88.gemini.media.PhotoPermissions
 import com.m88.gemini.media.PhotoWatcher
 import com.m88.gemini.service.AssistantService
+import com.m88.gemini.service.MediaButtonGuard
 import com.m88.gemini.service.SessionBridge
 import com.m88.gemini.settings.AnswerLength
 import com.m88.gemini.settings.EngineMode
@@ -113,6 +115,11 @@ data class UiState(
     /** 안경 버튼으로 찍은 사진을 Wi-Fi 로 안경에서 직접 가져올지 */
     val autoImportPhotos: Boolean = true,
     /**
+     * 안경 버튼(블루투스 재생 키)을 눌러도 폰의 음악 앱이 재생되지 않게 우리 앱이 가로챌지.
+     * 기본 켜짐 — 끄면 안경 버튼이 예전처럼 삼성 뮤직·유튜브 뮤직을 재생한다.
+     */
+    val blockMediaButtons: Boolean = true,
+    /**
      * 사진 가져오기에 **사용자가 켜 둔 2.4GHz 모바일 핫스팟**을 쓸지.
      * 안드로이드 기본 임시 핫스팟(LocalOnlyHotspot)은 휴대폰에 따라 5GHz 로 열려
      * 2.4GHz 전용인 안경이 붙지 못한다. 그때 이 값을 켜고 SSID·비밀번호를 저장하면
@@ -174,6 +181,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         private const val KEY_ECHO_GUARD = "echo_guard"
         private const val KEY_AUTO_PHOTO = "auto_photo"
         private const val KEY_AUTO_IMPORT = "auto_import_photos"
+        private const val KEY_BLOCK_MEDIA_BUTTONS = "block_glasses_media_buttons"
         private const val KEY_USE_CUSTOM_HOTSPOT = "use_custom_hotspot"
         private const val KEY_CUSTOM_HOTSPOT_SSID = "custom_hotspot_ssid"
         private const val KEY_CUSTOM_HOTSPOT_PASSWORD = "custom_hotspot_password"
@@ -305,6 +313,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             mainHandler.post { toggleTalk() }
         }
 
+        override fun onGlassesButton() {
+            mainHandler.post { onGlassesButtonPressed() }
+        }
+
         override fun onCapture() {
             mainHandler.post { captureOneTouch(fromGlassesButton = true) }
         }
@@ -410,6 +422,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             customPrompt = prefs.getString(KEY_CUSTOM_PROMPT, "").orEmpty(),
             autoPhoto = prefs.getBoolean(KEY_AUTO_PHOTO, true),
             autoImportPhotos = prefs.getBoolean(KEY_AUTO_IMPORT, true),
+            blockMediaButtons = prefs.getBoolean(KEY_BLOCK_MEDIA_BUTTONS, true),
             useCustomHotspot = prefs.getBoolean(KEY_USE_CUSTOM_HOTSPOT, false),
             customHotspotSsid = prefs.getString(KEY_CUSTOM_HOTSPOT_SSID, "").orEmpty(),
             customHotspotPassword = prefs.getString(KEY_CUSTOM_HOTSPOT_PASSWORD, "").orEmpty(),
@@ -437,6 +450,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         // 안경 전원을 켜고 끄면(오디오 장치 추가/제거) 화면 상태를 바로 갱신한다.
         routeManager.startDeviceMonitoring { mainHandler.post { onAudioDevicesChanged() } }
         applyVoiceSettings()
+        // 저장된 설정을 미디어 버튼 가로채기 쪽에도 알린다 (서비스가 먼저 뜨는 경우 대비).
+        MediaButtonGuard.setEnabled(state.blockMediaButtons)
         tts.setListener(object : TtsSpeaker.Listener {
             override fun onTtsStart() {
                 state = state.copy(usingTts = true)
@@ -831,6 +846,55 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * 안경 버튼(블루투스 재생 키) 한 번 — **대화를 켜지 않아도** 방금 사진을 설명한다.
+     *
+     * 사용자 요구(2026-12-10): "대화 안하고도 안경 버튼 누르면 바로 무슨 사진인지 알려줘".
+     *  - 대화 중·연결 중: 예전처럼 마이크 켜고 끄기
+     *  - 대기 중 + M88Pro 연결: 안경에 있는 **최신 사진 1장**을 가져와 바로 음성으로 설명
+     *  - 대기 중 + 방금 찍은 사진이 갤러리에 있음: 그 사진을 바로 설명
+     *  - 사진이 없으면: 예전처럼 대화를 시작한다 (버튼이 먹통이 되지 않게)
+     */
+    fun onGlassesButtonPressed() {
+        if (state.session == SessionState.LIVE || state.session == SessionState.CONNECTING) {
+            toggleTalk()
+            return
+        }
+        if (canImportFromGlasses()) {
+            appendLog("시스템", "🕶️ 안경 버튼: 안경에 있는 최신 사진을 가져와 바로 설명합니다.")
+            importAndDescribeNewestGlassesPhoto()
+            return
+        }
+        val recent = MediaStoreUtils.latestPhotoWithin(getApplication(), 180)
+        if (recent != null && state.apiKey.trim().isNotEmpty()) {
+            appendLog("시스템", "🕶️ 안경 버튼: 방금 사진(${recent.displayName})을 바로 설명합니다.")
+            analyzePhotoInStandby(recent.uri)
+            return
+        }
+        appendLog(
+            "안내",
+            "안경 버튼: 대화를 시작합니다. (안경으로 사진을 찍어 두면 버튼 한 번에 바로 설명합니다)"
+        )
+        startSession()
+    }
+
+    /** 안경에 저장된 사진을 Wi-Fi 로 직접 가져올 수 있는 상태인지 (M88Pro + 자동 가져오기 켜짐) */
+    private fun canImportFromGlasses(): Boolean =
+        state.bleState == BleState.CONNECTED && state.autoImportPhotos && bleClient.isM88Pro()
+
+    /**
+     * 안경에 저장된 **가장 최근 사진**을 가져와 바로 설명한다 (대화를 켜지 않아도 된다).
+     * Wi-Fi 접속·FTP 다운로드에 10~20초 걸리므로, 버튼이 눌렸다는 것만 짧게 소리로 알린다.
+     */
+    private fun importAndDescribeNewestGlassesPhoto() {
+        if (state.photoImporting) {
+            appendLog("안내", "이미 안경 사진을 가져오는 중입니다. 끝나면 바로 설명합니다.")
+            return
+        }
+        if (state.apiKey.trim().isNotEmpty()) speakInStandby("안경 사진을 가져오는 중입니다.")
+        importGlassesPhotos(auto = true, fallbackLatest = true)
+    }
+
     // ---------------------------------------------------------------- 안경 BLE
 
     private fun createBleListener(): GlassesBleClient.Listener {
@@ -856,6 +920,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     state = state.copy(bleState = bleState, bleStatusText = message)
                     if (bleState == BleState.CONNECTED) {
                         rememberGlasses()
+                        // 안경 버튼으로 폰 음악이 재생되지 않게 미디어 버튼을 가로챈다 (기본 켜짐).
+                        startMediaButtonGuardIfNeeded()
                         // BLE 만 붙은 상태일 수 있다. 오디오(HFP/A2DP)가 없으면 바로 밀어 준다.
                         tryConnectGlassesAudio(auto = true)
                     }
@@ -1087,24 +1153,25 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 🕶️ 안경으로 바로 찍어 물어보기 (UI 카드의 버튼) */
     fun captureWithGlasses() {
-        if (state.session != SessionState.LIVE) {
-            appendLog("안내", "대화를 먼저 시작해야 안경으로 찍은 사진을 물어볼 수 있습니다.")
-            return
-        }
         if (state.bleState != BleState.CONNECTED) {
             appendLog("안내", "안경 BLE 에 먼저 연결해 주세요. 위의 '안경 BLE 연결' 카드에서 연결할 수 있습니다.")
+            return
+        }
+        // M88Pro 는 앱이 안경 셔터를 누를 수 없다. 대신 안경에 있는 최신 사진을 가져와 바로 설명한다.
+        // (대화를 켜지 않아도 되고, 예전처럼 "대화를 먼저 시작해야…" 안내가 뜨지 않는다)
+        if (bleClient.isM88Pro()) {
+            importAndDescribeNewestGlassesPhoto()
+            return
+        }
+        if (state.session != SessionState.LIVE) {
+            appendLog("안내", "대화를 먼저 시작해야 안경으로 찍은 사진을 물어볼 수 있습니다.")
             return
         }
         if (!state.bleProtocolSupported) {
             appendLog(
                 "안내",
-                if (state.bleProfileText.startsWith("M88Pro")) {
-                    "M88Pro 안경은 앱에서 촬영을 시작할 수 없습니다. 안경의 촬영 버튼을 직접 누르면 " +
-                        "사진이 갤러리로 들어오고, 앱이 바로 설명해 줍니다."
-                } else {
-                    "이 안경에는 HeyCyan/Oudmon 명령 채널이 없어 BLE 직접 촬영을 할 수 없습니다. " +
-                        "대신 안경으로 찍은 사진이 갤러리에 들어오면 '새 사진 자동 설명'이 바로 설명합니다."
-                }
+                "이 안경에는 HeyCyan/Oudmon 명령 채널이 없어 BLE 직접 촬영을 할 수 없습니다. " +
+                    "대신 안경으로 찍은 사진이 갤러리에 들어오면 '새 사진 자동 설명'이 바로 설명합니다."
             )
             return
         }
@@ -1509,7 +1576,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      *  5. 새 사진을 내려받아 갤러리(DCIM/M88글래스)에 저장한다.
      *  6. `54 07`(다운로드 완료)과 `54 13 00`(Wi-Fi 끄기)으로 마무리하고 핫스팟을 닫는다.
      */
-    fun importGlassesPhotos(auto: Boolean = false) {
+    fun importGlassesPhotos(auto: Boolean = false, fallbackLatest: Boolean = false) {
         if (state.photoImporting) {
             appendLog("안내", "이미 안경 사진을 가져오는 중입니다.")
             return
@@ -1543,7 +1610,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         //   54 13 01(안경 AP 켜기) → 54 04 로 안경 주소 → 휴대폰이 안경 AP 에 접속 → FTP 다운로드
         // 안경 AP 접속이 안 되면 예전의 휴대폰 핫스팟 방식으로 폴백한다.
         viewModelScope.launch {
-            val done = runCatching { importViaGlassesAp(auto) }
+            val done = runCatching { importViaGlassesAp(auto, fallbackLatest) }
                 .onFailure { appendLog("안경", "안경 Wi-Fi(AP) 방식 실패: ${it.message}") }
                 .getOrDefault(false)
             if (!done) {
@@ -1553,13 +1620,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     "안내",
                     "안경 Wi-Fi(AP)로 가져오지 못해 휴대폰 핫스팟 방식으로 다시 시도합니다."
                 )
-                importGlassesViaHotspot(auto)
+                importGlassesViaHotspot(auto, fallbackLatest)
             }
         }
     }
 
     /** 예전 방식: 휴대폰 핫스팟을 열고 안경이 그 핫스팟에 붙기를 기다린다 (폴백). */
-    private fun importGlassesViaHotspot(auto: Boolean = false) {
+    private fun importGlassesViaHotspot(auto: Boolean = false, fallbackLatest: Boolean = false) {
         // 사용자가 켜 둔 2.4GHz 모바일 핫스팟을 쓰는 경우에는 임시 핫스팟을 열지 않으므로
         // 핫스팟 권한도 필요 없다 (권한이 막혀 있어도 저장한 핫스팟으로는 가져올 수 있다).
         val customSsid = state.customHotspotSsid.trim()
@@ -1719,8 +1786,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 step("안경 접속됨 (IP $ip)")
 
                 step("안경 사진 목록을 받는 중…")
-                // 방금 찍은 사진만 필요하므로 자동 가져오기는 최신 3장, 직접 가져오기는 최신 10장까지.
-                val limit = if (auto) 3 else 10
+                // 방금 찍은 사진 한 장만 필요하다 — 자동(안경 버튼)은 최신 1장, 직접 가져오기는 최신 10장.
+                val limit = if (auto) 1 else 10
                 var downloaded = try {
                     withContext(Dispatchers.IO) { fetchNewPhotos(ip, limit) }
                 } catch (e: Exception) {
@@ -1753,6 +1820,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     resultText = "안경에 새로 가져올 사진이 없습니다."
                     appendLog("시스템", resultText)
                     success = true
+                    if (fallbackLatest) describeLatestPhotoFallback()
                     return@launch
                 }
 
@@ -1762,7 +1830,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 success = true
                 resultText = "사진 ${downloaded.size}장 저장 완료"
 
-                // fetchNewPhotos 는 오래된 것부터 받으므로, 가장 최근 사진은 마지막 항목이다.
+                // fetchNewPhotos 는 최신 먼저로 돌려준다 — 첫 항목이 방금 찍은 사진이다.
                 describeImportedPhoto(downloaded)
             } catch (e: Exception) {
                 resultText = "사진을 가져오지 못했습니다: ${e.message}"
@@ -1809,7 +1877,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      *
      * @return 안경 AP 에 접속해 가져오기 단계까지 갔으면 true. 접속 자체를 못 했으면 false(폴백 필요).
      */
-    private suspend fun importViaGlassesAp(auto: Boolean): Boolean {
+    private suspend fun importViaGlassesAp(auto: Boolean, fallbackLatest: Boolean = false): Boolean {
         val bleName = bleClient.lastConnectedName
         val bleAddress = bleClient.lastConnectedAddress
         state = state.copy(photoImporting = true, photoImportStatus = "안경 Wi-Fi(AP) 준비 중…")
@@ -1923,7 +1991,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             step("안경 접속됨 (IP $ip)")
 
             step("안경 사진 목록을 받는 중…")
-            val limit = if (auto) 3 else 10
+            // 방금 찍은 사진 한 장만 필요하다 — 자동(안경 버튼)은 최신 1장, 직접 가져오기는 최신 10장.
+            // (여러 장 받으면 엉뚱한 사진을 설명할 위험만 커진다)
+            val limit = if (auto) 1 else 10
             var downloaded = try {
                 withContext(Dispatchers.IO) { fetchNewPhotos(ip, limit, ap.factory) }
             } catch (e: Exception) {
@@ -1945,6 +2015,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             if (downloaded.isEmpty()) {
                 appendLog("시스템", "안경에 새로 가져올 사진이 없습니다.")
                 state = state.copy(photoImportStatus = "새 사진 없음")
+                if (fallbackLatest) describeLatestPhotoFallback()
             } else {
                 step("사진 ${downloaded.size}장을 갤러리에 저장했습니다.")
                 appendLog(
@@ -1981,31 +2052,59 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * 방금 가져온 사진 중 가장 최근 1장을 바로 설명한다 (핫스팟·안경 AP 두 경로 공용).
+     * 방금 가져온 사진 중 **가장 최근 1장**을 바로 설명한다 (핫스팟·안경 AP 두 경로 공용).
+     *
+     * v2.3.6 실기기 버그: `downloaded.lastOrNull()` 을 골랐는데, 안경 RTC 가 2098년으로
+     * 찍힌 예전 사진을 목록 맨 앞에 올리기 때문에 마지막 항목이 **예전 사진**이었다
+     * ("방금 찍은 게 아냐"). 이제 [fetchNewPhotos] 가 최신 먼저로 돌려주고 여기서는 `first` 를 쓴다.
      */
-    private fun describeImportedPhoto(downloaded: List<Uri>) {
-        val newest = downloaded.lastOrNull() ?: return
-        // 갤러리 감시가 같은 사진을 또 설명하지 않게 잠깐 잠근다.
+    private fun describeImportedPhoto(downloaded: List<ImportedPhoto>) {
+        val newest = downloaded.firstOrNull() ?: return
+        val how = when (newest.source) {
+            PhotoOrder.Source.MODIFY -> "안경 수정시각"
+            PhotoOrder.Source.NAME -> "파일명(안경 시계가 맞지 않음)"
+            PhotoOrder.Source.NONE -> "목록 순서(안경 시계가 맞지 않음)"
+        }
+        appendLog(
+            "시스템",
+            "📷 설명할 사진: ${newest.name} — ${downloaded.size}장 중 최신, ${how} 기준"
+        )
+        // 갤러리 감시가 같은 사진을 또 설명하게 잠시 잠근다.
         lastAutoPhotoAt = System.currentTimeMillis()
         if (state.session == SessionState.LIVE) {
             if (state.engine == EngineMode.REST) {
-                askRestWithPhoto(newest, AUTO_PHOTO_PROMPT)
+                askRestWithPhoto(newest.uri, AUTO_PHOTO_PROMPT)
             } else {
-                sendPhoto(newest, GLASSES_PHOTO_PROMPT)
+                sendPhoto(newest.uri, GLASSES_PHOTO_PROMPT)
             }
         } else if (state.apiKey.trim().isNotEmpty()) {
             // 대화를 켜지 않아도 바로 설명한다 (TTS 로 읽어 준다).
             lastPendingPhotoUri = null
             appendLog("시스템", "📷 대기 중이지만 방금 찍은 사진을 바로 설명합니다.")
-            analyzePhotoInStandby(newest)
+            analyzePhotoInStandby(newest.uri)
         } else {
-            lastPendingPhotoUri = newest
+            lastPendingPhotoUri = newest.uri
             lastPendingPhotoAt = System.currentTimeMillis()
             appendLog(
                 "안내",
                 "설명을 들으려면 설정에서 Gemini API 키를 넣어 주세요. '대화 시작' 을 누르면 이 사진을 설명합니다."
             )
         }
+    }
+
+    /**
+     * 안경에 **새 사진이 없을 때**의 대신 설명.
+     * 일부러 버튼을 눌렀는데 아무 소리도 없으면 고장으로 보이므로, 방금 갤러리에 들어온 사진을 설명한다.
+     */
+    private fun describeLatestPhotoFallback() {
+        if (state.apiKey.trim().isEmpty()) return
+        val recent = MediaStoreUtils.latestPhotoWithin(getApplication(), 600)
+        if (recent == null) {
+            appendLog("안내", "안경에도, 갤러리에도 방금 찍은 사진이 없습니다.")
+            return
+        }
+        appendLog("시스템", "🖼 안경에 새 사진이 없어 최근 사진(${recent.displayName})으로 설명합니다.")
+        analyzePhotoInStandby(recent.uri)
     }
 
     private fun step(text: String) {
@@ -2111,12 +2210,24 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** FTP 로 안경의 새 사진만 받아 갤러리에 저장하고, 저장된 Uri 목록을 돌려준다. */
+    /**
+     * 안경에서 가져온 사진 한 장. [fetchNewPhotos] 가 **최신 먼저** 돌려준다.
+     */
+    private data class ImportedPhoto(
+        val uri: Uri,
+        val name: String,
+        val size: Long,
+        /** 이 사진을 최신으로 판단한 시각(ms) */
+        val takenMs: Long,
+        val source: PhotoOrder.Source
+    )
+
+    /** FTP 로 안경의 새 사진만 받아 갤러리에 저장하고, 저장된 사진을 **최신 먼저** 돌려준다. */
     private fun fetchNewPhotos(
         ip: String,
         limit: Int = 3,
         factory: javax.net.SocketFactory? = null
-    ): List<Uri> {
+    ): List<ImportedPhoto> {
         val imported = prefs.getStringSet(KEY_IMPORTED_FILES, emptySet()).orEmpty().toMutableSet()
         val ftp = GlassesFtp.open(
             host = ip,
@@ -2126,25 +2237,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             timeoutMs = 8_000,
             factory = factory
         )
-        val saved = ArrayList<Uri>()
+        val saved = ArrayList<ImportedPhoto>()
         try {
             // 핫스팟이 막 열린 직후나 안경 FTP 서버가 늦게 뜨면 목록이 비어 있을 수 있다.
             // 500ms 간격으로 최대 5번 다시 조회한다.
-            var targets: List<GlassesFtp.RemoteFile> = emptyList()
+            var targets: List<PhotoOrder.Ranked> = emptyList()
             var attempt = 0
             while (attempt < 5) {
                 val files = listGlassesPhotos(ftp)
                     .filter { !it.isDir }
                     .filter { it.name.endsWith(".jpg", true) || it.name.endsWith(".jpeg", true) }
-                    .sortedWith(
-                        compareByDescending<GlassesFtp.RemoteFile> { it.modifiedMs }
-                            .thenByDescending { it.name }
-                    )
-                targets = files
-                    .filterNot { imported.contains("${it.name}:${it.size}") }
+                // 안경 RTC 가 1970·2098 같은 엉뚱한 해를 보내므로 그대로 정렬하면 안 된다.
+                // [PhotoOrder] 가 그럴듯한 시각만 믿고 최신 먼저로 줄을 세운다.
+                targets = PhotoOrder.newestFirst(files)
+                    .filterNot { imported.contains("${it.file.name}:${it.file.size}") }
                     // 안경에 사진이 40장 있어도 한 번에 다 받지 않는다 — 가장 최근 것부터 [limit]장만.
                     .take(limit)
-                    .reversed()
                 if (targets.isNotEmpty()) break
                 attempt += 1
                 if (attempt < 5) {
@@ -2155,13 +2263,25 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 Log.d("GlassesPhoto", "안경에 새로 받을 사진이 없습니다 (FTP 목록 ${'$'}attempt 회 확인)")
                 return emptyList()
             }
-            Log.d("GlassesPhoto", "받을 사진 ${'$'}{targets.size}장: " + targets.joinToString { it.name })
+            // 목록 정렬 상태를 남겨 둔다 — 엉뚱한 사진을 설명하면 이 줄로 원인을 알 수 있다.
+            Log.d(
+                "GlassesPhoto",
+                "받을 사진 ${'$'}{targets.size}장(최신 먼저): " +
+                    targets.joinToString { "${it.file.name}(${it.label} ${it.timeMs})" }
+            )
 
-            for (file in targets) {
+            for (ranked in targets) {
+                val file = ranked.file
+                if (ranked.source != PhotoOrder.Source.MODIFY) {
+                    Log.w(
+                        "GlassesPhoto",
+                        "안경 시계가 맞지 않았습니다: ${file.name} modify=${file.modifiedMs} → ${ranked.label} 기준"
+                    )
+                }
                 val bytes = ftp.downloadToBytes(file.name)
                 val uri = GlassesGallery.saveJpeg(getApplication(), file.name, bytes)
                 if (uri != null) {
-                    saved.add(uri)
+                    saved.add(ImportedPhoto(uri, file.name, file.size, ranked.timeMs, ranked.source))
                     imported.add("${file.name}:${file.size}")
                 } else {
                     Log.w("GlassesPhoto", "갤러리 저장 실패: ${file.name} (${bytes.size}바이트)")
@@ -2200,6 +2320,37 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         Log.d("GlassesPhoto", "안경 목록: 루트 ${root.size}개, 하위 폴더 ${nested.size}개")
         return root + nested
+    }
+
+    /**
+     * "안경 버튼으로 음악 재생 막기" 설정.
+     *
+     * 켜 두면 안경이 연결되어 있는 동안 우리 앱이 블루투스 재생 키를 가로채서
+     * 삼성 뮤직·유튜브 뮤직이 저절로 재생되지 않는다 (v2.3.7).
+     */
+    fun setBlockMediaButtons(enabled: Boolean) {
+        state = state.copy(blockMediaButtons = enabled)
+        prefs.edit().putBoolean(KEY_BLOCK_MEDIA_BUTTONS, enabled).apply()
+        MediaButtonGuard.setEnabled(enabled)
+        if (enabled) {
+            startMediaButtonGuardIfNeeded()
+        }
+        appendLog(
+            "시스템",
+            if (enabled) {
+                "🔇 안경 버튼으로 음악이 재생되지 않게 막습니다. 버튼을 누르면 앱이 사진을 설명합니다."
+            } else {
+                "안경 버튼 음악 차단을 껐습니다. 이제 안경 버튼은 폰의 음악 앱을 재생합니다."
+            }
+        )
+    }
+
+    /** 안경이 연결되어 있으면 안경 버튼(미디어 버튼) 가로채기를 켜 둔다. */
+    private fun startMediaButtonGuardIfNeeded() {
+        if (!state.blockMediaButtons) return
+        if (!MediaButtonGuard.enabled) return
+        if (state.bleState != BleState.CONNECTED) return
+        MediaButtonGuard.start(getApplication())
     }
 
     fun setAutoImportPhotos(enabled: Boolean) {
@@ -2765,7 +2916,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private fun analyzePhotoInStandby(uri: Uri) {
         val apiKey = state.apiKey.trim()
         if (apiKey.isEmpty()) return
-        appendLog("시스템", "사진을 바로 설명합니다 (${state.mode.label} 모드).")
+        appendLog(
+            "시스템",
+            "사진을 바로 설명합니다 (${state.mode.label} 모드) — 답은 안경(또는 폰) 스피커로 읽어 드립니다."
+        )
         state = state.copy(thinking = true)
         viewModelScope.launch {
             val jpeg = withContext(Dispatchers.IO) { ImageUtils.toJpeg(getApplication(), uri) }
@@ -3039,6 +3193,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun captureOneTouch(fromGlassesButton: Boolean = false): CaptureOutcome {
         if (state.session != SessionState.LIVE) {
+            // 두 번 누름 + M88Pro: 대화를 켜지 않고도 안경의 최신 사진을 바로 설명한다.
+            if (fromGlassesButton && canImportFromGlasses()) {
+                appendLog("시스템", "🕶️ 안경 버튼 두 번: 안경의 최신 사진을 바로 설명합니다.")
+                importAndDescribeNewestGlassesPhoto()
+                return CaptureOutcome.LATEST_GALLERY
+            }
             appendLog(
                 "안내",
                 if (fromGlassesButton) "안경 버튼: 대화를 먼저 시작합니다. 다시 누르면 사진을 찍습니다."
@@ -3478,6 +3638,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     override fun onCleared() {
         super.onCleared()
         if (SessionBridge.actions === bridgeActions) SessionBridge.actions = null
+        // 앱 화면을 닫으면 안경 버튼 가로채기도 정리한다 (대화 서비스가 돌고 있으면 서비스가 이어 간다).
+        if (!SessionBridge.serviceRunning) runCatching { MediaButtonGuard.stop() }
         stopPhotoWatcher()
         wakeListening = false
         runCatching { hotspot.stop() }

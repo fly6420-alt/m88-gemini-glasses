@@ -145,6 +145,8 @@ class AssistantService : Service() {
         startInForeground()
         acquireWakeLock()
         setupMediaSession()
+        // 서비스(대화 중)에도 안경 버튼 가로채기를 같이 켜 둔다 — 안경이 연결된 것만으로 켜지지 않은 경우 대비.
+        MediaButtonGuard.start(this)
         updateNotification()
         return START_NOT_STICKY
     }
@@ -224,6 +226,10 @@ class AssistantService : Service() {
         runCatching { if (lock.isHeld) lock.release() }
     }
 
+    /**
+     * 대화 중에는 이 서비스의 세션이 안경 버튼을 받는다.
+     * (대화를 켜지 않은 때는 [MediaButtonGuard] 가 같은 일을 한다 — v2.3.7)
+     */
     private fun setupMediaSession() {
         if (mediaSession != null) return
         val session = MediaSession(this, "M88Gemini")

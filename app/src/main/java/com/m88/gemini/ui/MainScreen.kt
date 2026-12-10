@@ -879,7 +879,8 @@ fun MainScreen(viewModel: MainViewModel) {
                 onShowDiagnostics = { showBleDiagnostics = true },
                 onCopyDiagnostics = { copyBleDiagnostics() },
                 onCopyPacketLog = { copyPacketLog() },
-                onWatchButton = { viewModel.watchGlassesButton() }
+                onWatchButton = { viewModel.watchGlassesButton() },
+                onToggleBlockMedia = { viewModel.setBlockMediaButtons(it) }
             )
 
             Spacer(Modifier.height(10.dp))
@@ -1655,10 +1656,13 @@ private fun BleCard(
     onShowDiagnostics: () -> Unit,
     onCopyDiagnostics: () -> Unit,
     onCopyPacketLog: () -> Unit,
-    onWatchButton: () -> Unit
+    onWatchButton: () -> Unit,
+    onToggleBlockMedia: (Boolean) -> Unit
 ) {
     val connected = state.bleState == BleState.CONNECTED
     val connecting = state.bleState == BleState.CONNECTING
+    // M88Pro 는 앱이 셔터를 누를 수 없어 '안경의 최신 사진을 가져와 설명' 으로 동작한다.
+    val m88pro = state.bleProfileText.startsWith("M88Pro")
 
     val dotColor = when (state.bleState) {
         BleState.CONNECTED -> Color(0xFF2E7D32)
@@ -1778,14 +1782,18 @@ private fun BleCard(
                     .fillMaxWidth()
                     .height(54.dp)
             ) {
-                Text("🕶️ 안경으로 바로 찍어 물어보기", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                Text(
+                    if (m88pro) "🕶️ 안경 최신 사진 가져와 바로 설명" else "🕶️ 안경으로 바로 찍어 물어보기",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
             }
             Text(
                 text = if (state.bleProtocolSupported) {
                     "대화 중에 누르면 안경 카메라로 한 장 찍어 제미나이가 안경 스피커로 설명합니다."
-                } else if (state.bleProfileText.startsWith("M88Pro")) {
-                    "M88Pro는 안경의 촬영 버튼으로 찍습니다. 버튼을 누르면 앱이 신호를 받아 " +
-                        "갤러리에 들어온 사진을 바로 설명합니다."
+                } else if (m88pro) {
+                    "안경 안에 있는 가장 최근 사진을 와이파이(Wi-Fi)로 가져와 바로 설명합니다. " +
+                        "대화를 켜지 않아도 되고, 안경 촬영 버튼을 누를 때도 자동으로 이렇게 동작합니다."
                 } else {
                     "명령 채널이 없으면 자동 촬영 대신 위의 '새 사진 자동 설명'을 쓰세요. " +
                         "아래 진단 목록을 보내 주시면 이 안경에 맞춰 드립니다."
@@ -1794,6 +1802,27 @@ private fun BleCard(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(top = 6.dp)
             )
+
+            // ------------------------------------------------ 안경 버튼으로 음악이 재생되는 문제 막기
+            Spacer(Modifier.height(8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "🔇 안경 버튼으로 음악이 재생되지 않게 막기",
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                    Text(
+                        text = "안경 버튼(블루투스 재생 키)을 눌러도 삼성 뮤직·유튜브 뮤직이 저절로 재생되지 " +
+                            "않게 앱이 가로챕니다. 그 대신 버튼을 누르면 방금 사진을 바로 설명합니다.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = state.blockMediaButtons,
+                    onCheckedChange = onToggleBlockMedia
+                )
+            }
 
             if (connected) {
                 Spacer(Modifier.height(8.dp))

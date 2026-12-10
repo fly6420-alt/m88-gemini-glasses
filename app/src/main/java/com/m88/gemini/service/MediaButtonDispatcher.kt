@@ -7,7 +7,7 @@ import android.os.SystemClock
 /**
  * 안경(블루투스 이어폰형) 버튼 처리.
  *
- *  - 한 번 누름: AI 비서 부르기 / 마이크 켜고 끄기
+ *  - 한 번 누름: 대화 중이면 대화 켜고 끄기, **대기 중이면 방금 사진을 바로 설명**
  *  - 두 번 누름: 즉시 사진 촬영 + 분석
  *
  * 한 번과 두 번을 구분해야 해서, 첫 누름은 [DOUBLE_WINDOW_MS] 만큼 기다렸다가 실행한다.
@@ -37,7 +37,7 @@ object MediaButtonDispatcher {
 
         val single = Runnable {
             pendingSingle = null
-            SessionBridge.actions?.onToggleTalk()
+            SessionBridge.actions?.onGlassesButton()
         }
         pendingSingle = single
         handler.postDelayed(single, DOUBLE_WINDOW_MS)
