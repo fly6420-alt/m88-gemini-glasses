@@ -1713,11 +1713,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     withResponse = true,
                     gapMs = 200L
                 )
-                bleClient.sendM88Commands(
+                wifiTurnedOn = bleClient.sendM88Commands(
                     listOf(M88Wifi.buildWifiSwitch(true) to "안경 Wi-Fi 켜기"),
                     withResponse = true
                 )
-                wifiTurnedOn = true
+                if (!wifiTurnedOn) {
+                    appendLog(
+                        "오류",
+                        "안경 Wi-Fi 켜기 명령을 보내지 못했습니다 — 안경 연결을 확인해 주세요."
+                    )
+                }
 
                 step("안경이 접속하기를 기다립니다…")
                 // 실물 로그(08:22:16~08:22:28): 안경은 `54 04 01 c0a83001`(상태 1, 게이트웨이
@@ -1742,11 +1747,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         withResponse = true,
                         gapMs = 200L
                     )
-                    bleClient.sendM88Commands(
+                    wifiTurnedOn = bleClient.sendM88Commands(
                         listOf(M88Wifi.buildWifiSwitch(true) to "안경 Wi-Fi 다시 켜기"),
                         withResponse = true
                     )
-                    wifiTurnedOn = true
                     reported = awaitWifiIp(12_000L)
                     appendLog(
                         "안경",
@@ -1904,7 +1908,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     "위치 서비스가 꺼져 있어 Wi-Fi 검색·접속이 막힐 수 있습니다. 안드로이드 12 이하에서는 위치를 켜 주세요."
                 )
             }
-            bleClient.sendM88Commands(
+            val sentToGlasses = bleClient.sendM88Commands(
                 listOf(
                     M88Wifi.buildFileCountQuery() to "사진 개수 조회",
                     M88Wifi.buildWifiSwitch(true) to "안경 Wi-Fi(AP) 켜기"
@@ -1912,7 +1916,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 withResponse = true,
                 gapMs = 150L
             )
-            wifiTurnedOn = true
+            // 실제로 전송됐을 때만 '켰음' 으로 본다 — 나중에 보내는 `54 13 00`(끄기)의 기준이다.
+            wifiTurnedOn = sentToGlasses
+            if (!sentToGlasses) {
+                appendLog(
+                    "오류",
+                    "안경에 Wi-Fi(AP) 켜기 명령을 보내지 못했습니다 (안경이 쓰기 완료를 알려 주지 않음). " +
+                        "안경 전원을 확인한 뒤 다시 시도해 주세요."
+                )
+                step("안경 Wi-Fi(AP) 켜기 명령 전송 실패")
+                return false
+            }
 
             // 안경이 알려 주는 AP 주소 (실물: 54 04 01 c0a83001 = 192.168.48.1)
             var reported = awaitWifiIp(6_000L)

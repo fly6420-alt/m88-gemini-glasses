@@ -18,6 +18,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -26,6 +27,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -121,6 +123,30 @@ class GlassesBleClient(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val writeMutex = Mutex()
+
+    /**
+     * 지금 스택이 처리 중인 with-response 쓰기의 `onCharacteristicWrite()` 결과를 받는 자리.
+     *
+     * 2026-12-10 22:17 실기기: `33f3` 로 `54 05`(사진 개수) → `54 13 01`(Wi-Fi 켜기) 를 150ms 간격으로
+     * 보냈더니 안드로이드 13+ 스택이 두 번째를 `ERROR_GATT_WRITE_REQUEST_BUSY`(201) 로 즉시 거절해
+     * 안경에는 `54 13 01` 이 전혀 닿지 않았다. 이제 쓰기 완료 콜백까지 기다린 뒤 다음 프레임을 보낸다.
+     */
+    @Volatile
+    private var pendingWriteAck: CompletableDeferred<Int>? = null
+
+    /** `gatt.writeCharacteristic()` 를 호출한 뒤 콜백을 기다리는 중인지 — 늦게 오는 다른 쓰기 콜백을 걸러낸다 */
+    @Volatile
+    private var writeInFlight = false
+
+    private val writeGate = BleWriteGate(
+        onRetry = { attempt, status, delayMs ->
+            listener.onLog(
+                "시스템",
+                "33f3 쓰기 재시도 — " + BleWritePolicy.describe(status) +
+                    " → ${delayMs}ms 후 ${attempt + 1}번째 시도"
+            )
+        }
+    )
 
     private val bluetoothManager: BluetoothManager? =
         context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
@@ -383,6 +409,7 @@ class GlassesBleClient(
         aiWriteChar = null
         notifyChannels.clear()
         subscribeQueue.clear()
+        pendingWriteAck = null
         mainHandler.removeCallbacks(subscribeRunnable)
         profile = GlassesProfile.UNKNOWN
         buttonWatchUntil = 0L
@@ -451,6 +478,7 @@ class GlassesBleClient(
                     aiWriteChar = null
                     notifyChannels.clear()
                     subscribeQueue.clear()
+                    pendingWriteAck = null
                     mainHandler.removeCallbacks(subscribeRunnable)
                     servicesDiscovered = false
                     discoveryStarted = false
@@ -478,6 +506,17 @@ class GlassesBleClient(
             }
             servicesDiscovered = true
             mapServices(gatt)
+        }
+
+        override fun onCharacteristicWrite(
+            gatt: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            status: Int
+        ) {
+            // 지금 스택에 넣어 둔 쓰기의 완료만 받는다.
+            // (WRITE_NO_RESPONSE 프레임의 콜백이 늦게 와서 다음 프레임의 완료로 읽히는 것을 막는다.)
+            if (!writeInFlight) return
+            pendingWriteAck?.complete(status)
         }
 
         override fun onCharacteristicChanged(
@@ -1139,71 +1178,141 @@ class GlassesBleClient(
         }
         scope.launch {
             writeMutex.withLock {
-                val ok = writeChunkAuto(localGatt, target, frame)
-                listener.onLog(
-                    "시스템",
-                    "$label 전송 " + if (ok) "완료 (" + M88Pro.hex(frame) + ")" else "실패 (" + M88Pro.hex(frame) + ")"
-                )
+                when (val outcome = writeChunkAuto(localGatt, target, frame)) {
+                    is WriteOutcome.Ok -> listener.onLog(
+                        "시스템",
+                        "$label 전송 완료 (" + M88Pro.hex(frame) + ")"
+                    )
+
+                    is WriteOutcome.Failed -> listener.onLog(
+                        "오류",
+                        "$label 전송 실패 — " + outcome.describe() + " (" + M88Pro.hex(frame) + ")"
+                    )
+                }
             }
         }
     }
 
     /**
      * M88Pro 명령을 여러 개 순서대로 보낸다 (Wi-Fi SSID·비밀번호는 17바이트씩 여러 프레임).
-     * BLE 스택이 한 번에 하나만 처리하므로 프레임 사이에 [gapMs] 만큼 쉰다.
+     *
+     * with-response 프레임은 안경의 `onCharacteristicWrite()` 완료를 기다린 뒤 다음 프레임을 보낸다.
+     * (v2.3.7 까지는 고정 [gapMs] 만큼만 쉬었는데, 안드로이드 13+ 스택이 BUSY(201) 로 즉시 거절해
+     * `54 13 01` 같은 명령이 통째로 사라졌다.) [gapMs] 는 완료를 받은 뒤에 더 두는 여유 시간이다.
+     *
+     * @return 모든 프레임이 실제로 전송됐으면 true.
      */
     suspend fun sendM88Commands(
         frames: List<Pair<ByteArray, String>>,
         withResponse: Boolean = true,
         gapMs: Long = 120L
-    ) {
+    ): Boolean {
         val localGatt = gatt
         val target = m88WriteChar
         if (localGatt == null || target == null) {
             listener.onLog("안내", "M88Pro 명령 채널(33f3)이 없어 보낼 수 없습니다.")
-            return
+            return false
         }
-        writeMutex.withLock {
+        return writeMutex.withLock {
             for ((frame, label) in frames) {
-                val ok = writeChunkAuto(localGatt, target, frame, withResponse)
-                listener.onPacketLog("33f3→", M88Pro.hex(frame), "$label 보냄")
-                if (!ok) {
-                    listener.onLog("안내", "$label 전송 실패 — 안경 연결을 확인해 주세요.")
-                    return
+                when (val outcome = writeChunkAuto(localGatt, target, frame, withResponse)) {
+                    is WriteOutcome.Ok -> {
+                        // 실제로 나간 프레임만 '보냄' 으로 기록한다 (v2.3.7 은 실패해도 보냄으로 남았다).
+                        listener.onPacketLog(
+                            "33f3→",
+                            M88Pro.hex(frame),
+                            "$label 보냄" + if (outcome.awaited) " (안경 확인)" else ""
+                        )
+                    }
+
+                    is WriteOutcome.Failed -> {
+                        listener.onPacketLog(
+                            "33f3→",
+                            M88Pro.hex(frame),
+                            "$label 실패 — " + outcome.describe()
+                        )
+                        listener.onLog(
+                            "오류",
+                            "$label 전송 실패 — " + outcome.describe() +
+                                ". 안경 연결을 확인해 주세요."
+                        )
+                        return@withLock false
+                    }
                 }
                 if (gapMs > 0) delay(gapMs)
             }
+            true
         }
     }
 
     /** M88Pro 펌웨어인지 (사진 전송 명령을 쓸 수 있는지) */
     fun isM88Pro(): Boolean = profile == GlassesProfile.M88PRO
 
-    /** 쓰기 속성에 맞춰 WRITE_NO_RESPONSE / WRITE(with response) 를 골라 쓴다. */
+    /**
+     * 쓰기 속성에 맞춰 WRITE_NO_RESPONSE / WRITE(with response) 를 골라 쓴다.
+     *
+     * with-response 는 `onCharacteristicWrite()` 콜백까지 기다리고, BUSY(201) 로 즉시 거절되면
+     * 짧게 쉬었다가 최대 4회까지 다시 시도한다 ([BleWriteGate]).
+     */
     @Suppress("DEPRECATION")
-    private fun writeChunkAuto(
+    private suspend fun writeChunkAuto(
         gatt: BluetoothGatt,
         characteristic: BluetoothGattCharacteristic,
         chunk: ByteArray,
         preferResponse: Boolean = false
-    ): Boolean {
+    ): WriteOutcome {
+        val properties = characteristic.properties
+        val supportsResponse = properties and BluetoothGattCharacteristic.PROPERTY_WRITE != 0
         val supportsNoResponse =
-            characteristic.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE != 0
-        val writeType = if (supportsNoResponse && !preferResponse) {
-            BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-        } else {
-            BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+            properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE != 0
+        val withResponse = when {
+            preferResponse && supportsResponse -> true
+            supportsNoResponse -> false
+            else -> supportsResponse
         }
+        val writeType = if (withResponse) {
+            BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+        } else {
+            BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+        }
+        // 콜백이 먼저 올 수도 있으므로 쓰기를 넣기 전에 결과를 받을 자리를 마련해 둔다.
+        val ack = if (withResponse) CompletableDeferred<Int>() else null
+        if (ack != null) pendingWriteAck = ack
+        try {
+            return writeGate.write(
+                withResponse = withResponse,
+                begin = { startWrite(gatt, characteristic, chunk, writeType) },
+                awaitAck = { timeoutMs -> ack?.let { withTimeoutOrNull(timeoutMs) { it.await() } } }
+            )
+        } finally {
+            writeInFlight = false
+            if (ack != null && pendingWriteAck === ack) pendingWriteAck = null
+        }
+    }
+
+    /** `gatt.writeCharacteristic()` 한 번. 즉시 거절되면 상태 코드를 그대로 돌려준다. */
+    @Suppress("DEPRECATION")
+    private fun startWrite(
+        gatt: BluetoothGatt,
+        characteristic: BluetoothGattCharacteristic,
+        chunk: ByteArray,
+        writeType: Int
+    ): WriteStart {
         return try {
+            writeInFlight = true
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                gatt.writeCharacteristic(characteristic, chunk, writeType) == BluetoothGatt.GATT_SUCCESS
+                val status = gatt.writeCharacteristic(characteristic, chunk, writeType)
+                if (status == BluetoothGatt.GATT_SUCCESS) WriteStart.Queued
+                else WriteStart.Rejected(status)
             } else {
                 characteristic.writeType = writeType
                 characteristic.value = chunk
-                gatt.writeCharacteristic(characteristic)
+                // 안드로이드 13 이전 API 는 성공/실패만 알려 준다.
+                if (gatt.writeCharacteristic(characteristic)) WriteStart.Queued
+                else WriteStart.Rejected(BleWritePolicy.STATUS_WRITE_REJECTED)
             }
         } catch (e: SecurityException) {
-            false
+            WriteStart.Rejected(BleWritePolicy.STATUS_WRITE_REJECTED)
         }
     }
 

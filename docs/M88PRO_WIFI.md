@@ -84,6 +84,27 @@ Wheatpro `BluetoothLeService.d(String)` 파서와 `com.wheatpro.app.manager.apwi
 
 ## 이전 버전 기록
 
+### v2.3.8 (2026-12-10) — BLE 연속 전송 BUSY(201) 수정
+
+v2.3.7 실기기(삼성 Z Fold7 / Android 17) 로그: `📥 지금 안경 사진 가져오기` 를 누르면 대화 기록에
+`안경 Wi-Fi(AP) 켜기 전송 실패 — 안경 연결을 확인해 주세요.` 가 뜨고 안경에는 `54 13 01` 이 전혀 닿지 않았다.
+
+- 원인: `importViaGlassesAp()` 가 `54 05`(사진 개수) → `54 13 01`(Wi-Fi AP 켜기) 을
+  `withResponse = true, gapMs = 150` 으로 보냈다. `WRITE_TYPE_DEFAULT` 쓰기는 스택이 `onCharacteristicWrite()`
+  콜백을 줄 때까지 처리 중인데, v2.3.7 까지는 그 콜백을 기다리지 않고 150ms 뒤 다음 쓰기를 넣었다.
+  안드로이드 13+ 는 이때 `BluetoothStatusCodes.ERROR_GATT_WRITE_REQUEST_BUSY`(201) 로 **즉시** 실패시킨다.
+  (v2.3.6 이전 안드로이드에서도 같은 구조라, 명령이 몰리면 같은 증상이 났다.)
+- 수정 (`ble/BleWriteGate.kt`, `ble/GlassesBleClient.kt`):
+  - `onCharacteristicWrite(gatt, characteristic, status)` 를 구현해 with-response 쓰기의 **실제 완료**(최대 1,500ms)를
+    기다린 뒤 다음 프레임을 보낸다.
+  - `gatt.writeCharacteristic()` 이 `BUSY(201)` 등으로 즉시 실패하면 120ms → 250ms → 400ms 쉬며 최대 4회 재시도한다.
+  - `sendM88Frame()`·`sendM88Commands()` 모두 같은 `writeMutex` + `BleWriteGate` 경로를 타서 서로 겹치지 않는다.
+  - 패킷 로그는 **실제 전송 성공 시에만** `… 보냄 (안경 확인)` 으로 남기고, 실패하면 상태 코드(201·133·시간 초과)를 남긴다.
+  - `sendM88Commands()` 가 `Boolean` 을 돌려주고, `importViaGlassesAp()` 는 Wi-Fi 켜기 전송이 실패하면
+    `wifiTurnedOn` 을 세우지 않고 바로 실패 처리한다(안 보낸 `54 13 00` 끄기로 안경 Wi-Fi 를 끄지 않게).
+- 단위 테스트: `app/src/test/java/com/m88/gemini/ble/BleWriteGateTest.kt` (7개) — BUSY 재시도·4회 제한·
+  완료 대기 시간·콜백 거절·`WRITE_NO_RESPONSE` 무대기 검증.
+
 ### v2.3.7 (2026-12-10) — 최신 사진 선택과 버튼 음악 재생 차단
 
 v2.3.6 실기기에서 `안경 AP 접속 → FTP 125 전송 → Gemini 3.5 Flash Lite 설명` 파이프라인은 끝까지 동작했고,
