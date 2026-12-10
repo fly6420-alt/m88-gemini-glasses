@@ -60,7 +60,8 @@ object ModelCatalog {
 
     /** REST(generateContent) 텍스트 모델 — 폴백·텍스트 질문에 쓴다. */
     val REST: List<ModelOption> = listOf(
-        ModelOption("gemini-2.5-flash", "2.5 Flash (기본·빠름)", false),
+        // 2.5 Flash 는 새 API 키에서 "no longer available to new users" 404 → 3.5 Flash Lite 가 기본
+        ModelOption("gemini-3.5-flash-lite", "3.5 Flash Lite (기본·빠름)", false),
         ModelOption("gemini-2.5-pro", "2.5 Pro (정확·느림)", false),
         ModelOption("gemini-2.0-flash", "2.0 Flash (가벼움)", false),
         ModelOption("gemini-2.0-flash-lite", "2.0 Flash Lite (가장 가벼움)", false)

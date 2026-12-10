@@ -80,7 +80,7 @@ data class UiState(
     // 설정
     val apiKey: String = "",
     val model: String = GeminiLiveClient.DEFAULT_MODEL,
-    val restModel: String = "gemini-2.5-flash",
+    val restModel: String = GeminiRestClient.DEFAULT_MODEL,
     val useBluetooth: Boolean = true,
     /** 안경 마이크(통화모드) 사용. 끄면 폰 마이크 + 안경 스피커(미디어) 로 동작해 안경 촬영 버튼을 쓸 수 있다. */
     val glassesMic: Boolean = false,
@@ -382,7 +382,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             apiKey = prefs.getString(KEY_API_KEY, "").orEmpty(),
             model = prefs.getString(KEY_MODEL, "").orEmpty()
                 .ifBlank { GeminiLiveClient.DEFAULT_MODEL },
-            restModel = prefs.getString(KEY_REST_MODEL, "").orEmpty().ifBlank { "gemini-2.5-flash" },
+            // 2.5 Flash 는 새 API 키에서 404 라, 저장된 예전 값도 3.5 Flash Lite 로 바꿔 읽는다
+            restModel = GeminiRestClient.normalizeModel(
+                prefs.getString(KEY_REST_MODEL, "").orEmpty()
+            ),
             useBluetooth = prefs.getBoolean(KEY_BLUETOOTH, true),
             glassesMic = prefs.getBoolean(KEY_GLASSES_MIC, false),
             echoGuard = prefs.getBoolean(KEY_ECHO_GUARD, true),

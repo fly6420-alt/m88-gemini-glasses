@@ -22,6 +22,24 @@ object GeminiRestClient {
     private const val TAG = "GeminiRestClient"
     private const val BASE = "https://generativelanguage.googleapis.com/v1beta/models/"
 
+    /**
+     * REST(generateContent) 기본 모델 — 사진 분석·글로 묻기·자동 사진 설명이 모두 이걸 쓴다.
+     *
+     * 2026-12-10 실기기: `models/gemini-2.5-flash` 가 새 API 키에서
+     * `404 … is no longer available to new users. Please update your code to use
+     * models/gemini-3.5-flash-lite` 로 거절되어 REST 경로가 전부 실패했다.
+     */
+    const val DEFAULT_MODEL = "gemini-3.5-flash-lite"
+
+    /** 예전 버전이 저장해 둔 모델 이름 → 지금 기본 모델. 설정에 남아 있어도 그대로 쓰지 않는다. */
+    private val RETIRED_MODELS = mapOf("gemini-2.5-flash" to DEFAULT_MODEL)
+
+    /**
+     * 모델이 없거나(404) 더 이상 제공되지 않을 때 차례로 더 시도할 모델.
+     * 오래된 키는 2.5 Flash 가 아직 열려 있어, 첫 후보가 404 여도 답을 받을 수 있다.
+     */
+    private val FALLBACK_MODELS = listOf(DEFAULT_MODEL, "gemini-2.5-flash", "gemini-2.0-flash")
+
     private val jsonType = "application/json; charset=utf-8".toMediaType()
 
     private val http: OkHttpClient by lazy {
@@ -34,9 +52,22 @@ object GeminiRestClient {
 
     data class Reply(val text: String, val model: String)
 
+    /** 저장된 모델 이름을 지금 열려 있는 이름으로 바꾼다 (`models/` 접두사 제거 포함). */
+    fun normalizeModel(model: String): String {
+        val clean = model.trim().removePrefix("models/").ifBlank { DEFAULT_MODEL }
+        return RETIRED_MODELS[clean] ?: clean
+    }
+
+    /** 실제로 시도할 모델 순서 — 요청한 모델 → 기본 → 예비 모델. 중복은 지운다. */
+    fun candidateModels(model: String): List<String> =
+        (listOf(normalizeModel(model)) + FALLBACK_MODELS).distinct()
+
     /**
      * 한 번 묻고 답을 받는다. 네트워크를 타므로 IO 스레드에서 호출한다.
      * 실패하면 예외 메시지를 담은 [Result.failure].
+     *
+     * 404/400(모델 없음·제공 중단) 이면 [FALLBACK_MODELS] 의 다음 모델로 한 번 더 해 본다.
+     * (예전 키에서는 2.5 Flash, 새 키에서는 3.5 Flash Lite 가 열려 있다)
      */
     fun generate(
         apiKey: String,
@@ -48,8 +79,31 @@ object GeminiRestClient {
         temperature: Double = 0.8
     ): Result<Reply> {
         if (apiKey.isBlank()) return Result.failure(IllegalArgumentException("API 키가 없습니다."))
-        val modelName = model.trim().removePrefix("models/").ifBlank { "gemini-2.5-flash" }
+        val body = buildBody(systemInstruction, prompt, jpeg, maxOutputTokens, temperature)
 
+        var lastFailure: Result<Reply>? = null
+        for (candidate in candidateModels(model)) {
+            val result = requestModel(apiKey, candidate, body)
+            if (result.isSuccess) return result
+            lastFailure = result
+            if (!isModelUnavailable(result)) return result
+            Log.w(
+                TAG,
+                "모델 $candidate 를 쓸 수 없어 다음 후보로 넘어갑니다: ${result.exceptionOrNull()?.message}"
+            )
+        }
+        return lastFailure
+            ?: Result.failure(IllegalStateException("Gemini REST 모델을 찾지 못했습니다."))
+    }
+
+    /** 요청 본문 — 모델만 바꿔 가며 같은 내용을 보낸다. */
+    private fun buildBody(
+        systemInstruction: String,
+        prompt: String,
+        jpeg: ByteArray?,
+        maxOutputTokens: Int,
+        temperature: Double
+    ): JSONObject {
         val parts = JSONArray()
         parts.put(JSONObject().put("text", prompt.ifBlank { "안녕하세요." }))
         if (jpeg != null && jpeg.isNotEmpty()) {
@@ -64,7 +118,7 @@ object GeminiRestClient {
             )
         }
 
-        val body = JSONObject().apply {
+        return JSONObject().apply {
             if (systemInstruction.isNotBlank()) {
                 put(
                     "systemInstruction",
@@ -91,7 +145,10 @@ object GeminiRestClient {
                 }
             )
         }
+    }
 
+    /** 모델 하나로 한 번 호출한다. */
+    private fun requestModel(apiKey: String, modelName: String, body: JSONObject): Result<Reply> {
         val url = BASE + modelName + ":generateContent?key=" + URLEncoder.encode(apiKey, "UTF-8")
         val request = Request.Builder()
             .url(url)
@@ -107,21 +164,33 @@ object GeminiRestClient {
                     }.getOrNull()
                     val detail = message?.takeIf { it.isNotBlank() }
                         ?: text.take(200).ifBlank { "응답 본문 없음" }
-                    return Result.failure(
-                        IllegalStateException("Gemini REST ${response.code}: $detail")
+                    Result.failure(
+                        IllegalStateException("Gemini REST ${response.code} ($modelName): $detail")
                     )
-                }
-                val parsed = parseReply(text)
-                if (parsed.isNullOrBlank()) {
-                    Result.failure(IllegalStateException("Gemini가 빈 답변을 보냈습니다."))
                 } else {
-                    Result.success(Reply(parsed, modelName))
+                    val parsed = parseReply(text)
+                    if (parsed.isNullOrBlank()) {
+                        Result.failure(
+                            IllegalStateException("Gemini가 빈 답변을 보냈습니다. ($modelName)")
+                        )
+                    } else {
+                        Result.success(Reply(parsed, modelName))
+                    }
                 }
             }
         } catch (e: Exception) {
-            Log.w(TAG, "REST 호출 실패", e)
+            Log.w(TAG, "REST 호출 실패 ($modelName)", e)
             Result.failure(e)
         }
+    }
+
+    /** 모델이 없거나 더 이상 제공되지 않는 응답인지 (다른 모델로 더 시도해 볼 만한 경우) */
+    private fun isModelUnavailable(result: Result<Reply>): Boolean {
+        val message = result.exceptionOrNull()?.message ?: return false
+        if (message.contains("Gemini REST 404")) return true
+        return message.contains("Gemini REST 400") &&
+            (message.contains("no longer available", ignoreCase = true) ||
+                message.contains("not found", ignoreCase = true))
     }
 
     /** 텍스트 모델 목록(참고용). 네트워크 실패 시 빈 목록. */

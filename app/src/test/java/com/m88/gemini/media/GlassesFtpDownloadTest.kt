@@ -24,8 +24,16 @@ class GlassesFtpDownloadTest {
     private val mlsdLine =
         "perm=-rwxrwxrwx;modify=20980115235620;size=${photoBytes.size}; $photoName"
 
-    /** 필요한 명령만 흉내 내는 최소 FTP 서버. 받은 명령은 [commands] 에 쌓인다. */
-    private inner class FakeGlassesServer {
+    /**
+     * 필요한 명령만 흉내 내는 최소 FTP 서버. 받은 명령은 [commands] 에 쌓인다.
+     *
+     * [mlsdPrelim]·[retrPrelim] 은 데이터 전송 시작 응답이다. 실기기(2026-12-10)는
+     * `RETR` 에 `150` 이 아니라 `125 Data connection already open; transfer starting.` 으로 답했다.
+     */
+    private inner class FakeGlassesServer(
+        private val mlsdPrelim: String = "150 opening data connection",
+        private val retrPrelim: String = "150 opening data connection"
+    ) {
         val commands = mutableListOf<String>()
         private val control = ServerSocket(0)
         val port: Int get() = control.localPort
@@ -67,7 +75,7 @@ class GlassesFtpDownloadTest {
                             reply("227 Entering Passive Mode (127,0,0,1,${p / 256},${p % 256})")
                         }
                         "MLSD" -> {
-                            reply("150 opening data connection")
+                            reply(mlsdPrelim)
                             dataServer?.accept()?.use { data ->
                                 data.getOutputStream().write(
                                     ("type=file;$mlsdLine\r\ntype=dir;modify=20261210120000;perm=el; DCIM\r\n")
@@ -84,7 +92,7 @@ class GlassesFtpDownloadTest {
                             } else if (arg != photoName) {
                                 reply("550 $arg: no such file")
                             } else {
-                                reply("150 opening data connection")
+                                reply(retrPrelim)
                                 dataServer?.accept()?.use { data ->
                                     data.getOutputStream().write(photoBytes)
                                 }
@@ -134,6 +142,59 @@ class GlassesFtpDownloadTest {
             }
             val retr = server.commands.filter { it.startsWith("RETR ") }
             assertEquals(listOf("RETR $photoName"), retr)
+        } finally {
+            server.stop()
+        }
+    }
+
+    @Test
+    fun `서버가 125 로 전송 시작을 알려도 목록과 사진을 받는다`() {
+        val prelim125 = "125 Data connection already open; transfer starting."
+        val server = FakeGlassesServer(mlsdPrelim = prelim125, retrPrelim = prelim125).start()
+        try {
+            val ftp = GlassesFtp.open(
+                host = "127.0.0.1",
+                port = server.port,
+                user = "bk7258",
+                password = "123456"
+            )
+            try {
+                val files = ftp.listFiles()
+                assertEquals(1, files.size)
+                assertEquals(photoName, files[0].name)
+
+                val bytes = ftp.downloadToBytes(files[0].name)
+                assertTrue("125 응답 뒤 받은 바이트가 원본과 다릅니다", bytes.contentEquals(photoBytes))
+            } finally {
+                ftp.close()
+            }
+            assertEquals(listOf("RETR $photoName"), server.commands.filter { it.startsWith("RETR ") })
+        } finally {
+            server.stop()
+        }
+    }
+
+    @Test
+    fun `목록은 150, 사진 요청은 125 로 답해도 받는다`() {
+        val server = FakeGlassesServer(
+            mlsdPrelim = "150 opening data connection",
+            retrPrelim = "125 Data connection already open; transfer starting."
+        ).start()
+        try {
+            val ftp = GlassesFtp.open(
+                host = "127.0.0.1",
+                port = server.port,
+                user = "bk7258",
+                password = "123456"
+            )
+            try {
+                val files = ftp.listFiles()
+                assertEquals(photoName, files[0].name)
+                val bytes = ftp.downloadToBytes(files[0].name)
+                assertTrue(bytes.contentEquals(photoBytes))
+            } finally {
+                ftp.close()
+            }
         } finally {
             server.stop()
         }

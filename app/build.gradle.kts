@@ -12,8 +12,8 @@ android {
         applicationId = "com.m88.gemini"
         minSdk = 26
         targetSdk = 35
-        versionCode = 14
-        versionName = "2.3.5"
+        versionCode = 15
+        versionName = "2.3.6"
     }
 
     buildTypes {

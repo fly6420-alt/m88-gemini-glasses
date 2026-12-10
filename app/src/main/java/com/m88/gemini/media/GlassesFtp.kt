@@ -438,7 +438,7 @@ class GlassesFtp private constructor(
     private fun mlSd(): List<RemoteFile> {
         val data = openPassive()
         val reply = command("MLSD")
-        if (!reply.startsWith("150")) {
+        if (!isPreliminary(reply)) {
             data.close()
             throw FtpError("MLSD 거부: $reply")
         }
@@ -450,15 +450,15 @@ class GlassesFtp private constructor(
             }
         }
         data.close()
-        readReply()
-        Log.d(TAG, "MLSD 목록 ${files.size}개: " + files.joinToString { "${it.name}(${it.size}B)" })
+        val done = readReply()
+        Log.d(TAG, "MLSD 목록 ${files.size}개($done): " + files.joinToString { "${it.name}(${it.size}B)" })
         return files
     }
 
     private fun list(): List<RemoteFile> {
         val data = openPassive()
         val reply = command("LIST")
-        if (!reply.startsWith("150")) {
+        if (!isPreliminary(reply)) {
             data.close()
             throw FtpError("목록 요청 거부: $reply")
         }
@@ -470,8 +470,8 @@ class GlassesFtp private constructor(
             }
         }
         data.close()
-        readReply()
-        Log.d(TAG, "LIST 목록 ${files.size}개: " + files.joinToString { "${it.name}(${it.size}B)" })
+        val done = readReply()
+        Log.d(TAG, "LIST 목록 ${files.size}개($done): " + files.joinToString { "${it.name}(${it.size}B)" })
         return files
     }
 
@@ -517,19 +517,39 @@ class GlassesFtp private constructor(
         } finally {
             runCatching { data.close() }
         }
-        readReply()
+        val done = readReply()
+        // 안경은 정상 전송 뒤 `226 Transfer complete.` 를 보낸다. 2xx 가 아니면 데이터가 잘렸을 수 있다.
+        if (!done.startsWith("2")) {
+            Log.w(TAG, "RETR $clean 완료 응답이 2xx가 아닙니다: $done (${total}B 받음)")
+        }
         return total
     }
 
-    /** `RETR` 을 한 번 보내고, `150` 이면 데이터 소켓을, 아니면 거부 응답을 돌려준다. */
+    /**
+     * `RETR` 을 한 번 보내고, 데이터 전송 시작 응답이면 데이터 소켓을, 아니면 거부 응답을 돌려준다.
+     *
+     * RFC 959 의 1xx 는 **모두** 데이터 전송 시작(Positive Preliminary Reply)이다.
+     * 안경은 상황에 따라 `150 Opening data connection` 대신
+     * `125 Data connection already open; transfer starting.` 으로 답한다 (v2.3.5 실기기).
+     * 예전 구현은 `150` 만 정상으로 보고 `125` 를 `사진 요청 거부` 로 던졌다.
+     */
     private fun tryOpenRetrieve(name: String): RetrieveAttempt {
         val data = openPassive()
         val reply = command("RETR $name")
-        if (!reply.startsWith("150")) {
+        if (!isPreliminary(reply)) {
             runCatching { data.close() }
             return RetrieveAttempt(null, reply)
         }
         return RetrieveAttempt(data, reply)
+    }
+
+    /**
+     * 데이터 전송 시작 응답인지 — RFC 959 의 1xx(`120`,`125`,`150` …).
+     * `150` 만 보면 `125 Data connection already open` 을 거부로 오해한다.
+     */
+    private fun isPreliminary(reply: String): Boolean {
+        val code = reply.take(3).toIntOrNull() ?: return false
+        return code in 100..199
     }
 
     private class RetrieveAttempt(val data: Socket?, val reply: String)
